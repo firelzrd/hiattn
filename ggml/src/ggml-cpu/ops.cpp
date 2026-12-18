@@ -11964,6 +11964,7 @@ void ggml_compute_forward_top_k_mask(
 }
 
 // ggml_compute_forward_top_k_rows
+// params: n_kv, n_group, and without blocks the cells per pick: pick p is then the cells n_blk*p .. n_blk*p + n_blk - 1 (0: one cell)
 
 // one list per group of n_group rows: the picks live in any row of the group, then the extra cells of each row
 // the rows past ne1 that complete the last group have no picks and no extra cells
@@ -11983,7 +11984,7 @@ static void ggml_compute_forward_top_k_rows_grouped(
     const int64_t ne2     = top_k->ne[2];
     const int64_t ne3     = top_k->ne[3];
     const int64_t n_grp1  = (ne1 + n_group - 1)/n_group;
-    const int64_t n_blk   = blocks ? blocks->ne[0] : 1;
+    const int64_t n_blk   = blocks ? blocks->ne[0] : std::max(1, ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 2));
     const int64_t n_pick  = blocks ? blocks->ne[1] : score ? score->ne[0] : n_kv;
     const int64_t n_extra = extra ? extra->ne[0] : 0;
     const bool    is_list = dst->type == GGML_TYPE_I32;
@@ -12045,7 +12046,7 @@ static void ggml_compute_forward_top_k_rows_grouped(
                 continue;
             }
             for (int64_t i = 0; i < n_blk; ++i) {
-                const int32_t c = blocks ? *(const int32_t *) ((const char *) blocks->data + i*blocks->nb[0] + p*blocks->nb[1]) : (int32_t) p;
+                const int32_t c = blocks ? *(const int32_t *) ((const char *) blocks->data + i*blocks->nb[0] + p*blocks->nb[1]) : (int32_t) (p*n_blk + i);
                 emit(e++, c, rows_of[p]);
             }
         }
@@ -12085,7 +12086,7 @@ static void ggml_compute_forward_top_k_rows(
     const int64_t ne2     = dst->ne[2];
     const int64_t n_rows  = ggml_nrows(dst);
     const int64_t n_top   = top_k->ne[0];
-    const int64_t n_blk   = blocks ? blocks->ne[0] : 1;
+    const int64_t n_blk   = blocks ? blocks->ne[0] : std::max(1, ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 2));
     const int64_t n_pick  = blocks ? blocks->ne[1] : score ? score->ne[0] : n_kv;
     const int64_t n_extra = extra ? extra->ne[0] : 0;
 
@@ -12120,7 +12121,7 @@ static void ggml_compute_forward_top_k_rows(
                     live = s > -INFINITY;
                 }
                 if (live) {
-                    c = blocks ? *(const int32_t *) ((const char *) blocks->data + (e % n_blk)*blocks->nb[0] + p*blocks->nb[1]) : p;
+                    c = blocks ? *(const int32_t *) ((const char *) blocks->data + (e % n_blk)*blocks->nb[0] + p*blocks->nb[1]) : (int32_t) (p*n_blk + e % n_blk);
                 }
             } else if (e < n_top*n_blk + n_extra) {
                 c = *(const int32_t *) (extra_row + (e - n_top*n_blk)*extra->nb[0]);
@@ -12918,7 +12919,7 @@ void ggml_compute_forward_lightning_indexer(
     GGML_ASSERT(dst->type  == GGML_TYPE_F32);
     GGML_ASSERT(   q->type == GGML_TYPE_F32);
     GGML_ASSERT(   w->type == GGML_TYPE_F32);
-    GGML_ASSERT(   m->type == GGML_TYPE_F16);
+    GGML_ASSERT(   m->type == GGML_TYPE_F16 || m->type == GGML_TYPE_I32);
 
     GGML_TENSOR_LOCALS(int64_t, neq,  q, ne)
     GGML_TENSOR_LOCALS(size_t,  nbq,  q, nb)
@@ -12982,7 +12983,11 @@ void ggml_compute_forward_lightning_indexer(
                     score += MAX(qk, 0.0f) * w_row[h];
                 }
                 // apply mask
-                dst_row[ik] = score + GGML_CPU_FP16_TO_FP32(m_row[ik]);
+                if (m->type == GGML_TYPE_I32) {
+                    dst_row[ik] = ik < *(const int32_t *) m_row ? score : -INFINITY;
+                } else {
+                    dst_row[ik] = score + GGML_CPU_FP16_TO_FP32(m_row[ik]);
+                }
             }
         }
     }

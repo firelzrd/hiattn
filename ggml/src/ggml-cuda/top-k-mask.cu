@@ -189,7 +189,7 @@ static __global__ void top_k_rows_kernel(
                 live = score[p*ss0 + i1*ss1 + i2*ss2 + i3*ss3] > -INFINITY;
             }
             if (live) {
-                c = blocks ? blocks[(e % n_blk)*sb0 + p*sb1] : p;
+                c = blocks ? blocks[(e % n_blk)*sb0 + p*sb1] : (int32_t) (p*n_blk + e % n_blk);
             }
         } else if (e < n_top*n_blk + n_extra) {
             c = extra[(e - n_top*n_blk)*se0 + i1*se1 + i2*se2 + i3*se3];
@@ -291,7 +291,7 @@ static __global__ void top_k_rows_grouped_kernel(
         if (rows != 0) {
             const int64_t e0 = (n_listed + before + ggml_cuda_popc(ballot & (((ggml_cuda_thread_mask_t) 1 << lane) - 1)))*n_blk;
             for (int64_t i = 0; i < n_blk; ++i) {
-                emit(e0 + i, blocks ? blocks[i*sb0 + p*sb1] : (int32_t) p, rows);
+                emit(e0 + i, blocks ? blocks[i*sb0 + p*sb1] : (int32_t) (p*n_blk + i), rows);
             }
         }
         n_listed += total;
@@ -342,7 +342,7 @@ static void top_k_rows_grouped_cuda(ggml_backend_cuda_context & ctx, ggml_tensor
             extra  ? (const int32_t *) extra->data  : nullptr,
             (T *) dst->data, rows_of.get(),
             n_res, top_k->ne[1], n_grp1, top_k->ne[2], n_kv, n_group,
-            top_k->ne[0], n_pick, blocks ? blocks->ne[0] : 1, extra ? extra->ne[0] : 0,
+            top_k->ne[0], n_pick, blocks ? blocks->ne[0] : std::max(1, ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 2)), extra ? extra->ne[0] : 0,
             dst->nb[1]/sizeof(T), dst->nb[2]/sizeof(T), dst->nb[3]/sizeof(T),
             top_k->nb[0]/si, top_k->nb[1]/si, top_k->nb[2]/si, top_k->nb[3]/si,
             score  ? score->nb[0]/sf  : 0, score ? score->nb[1]/sf : 0, score ? score->nb[2]/sf : 0, score ? score->nb[3]/sf : 0,
@@ -387,7 +387,7 @@ static void top_k_rows_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
             extra  ? (const int32_t *) extra->data  : nullptr,
             (T *) dst->data,
             n_res, dst->ne[1], dst->ne[2], n_kv,
-            top_k->ne[0], n_pick, blocks ? blocks->ne[0] : 1, extra ? extra->ne[0] : 0,
+            top_k->ne[0], n_pick, blocks ? blocks->ne[0] : std::max(1, ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 2)), extra ? extra->ne[0] : 0,
             dst->nb[1]/sizeof(T), dst->nb[2]/sizeof(T), dst->nb[3]/sizeof(T),
             top_k->nb[0]/si, top_k->nb[1]/si, top_k->nb[2]/si, top_k->nb[3]/si,
             score  ? score->nb[0]/sf  : 0, score ? score->nb[1]/sf : 0, score ? score->nb[2]/sf : 0, score ? score->nb[3]/sf : 0,

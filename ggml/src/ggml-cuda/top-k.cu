@@ -248,9 +248,204 @@ static __global__ void top_k_radix_gather(
     }
 }
 
+// long rows: a sample of the row gives a threshold that some more than k values reach, one pass over the row lists these
+// candidates and the top k are taken from them. A row with too few or too many candidates is searched whole, so the
+// result never depends on the sample. Equal values: the lowest columns win, as in the kernels above
+#if !defined(GGML_USE_MUSA) // shared memory of the kernels
+#define TOP_K_SAMPLE_CANDIDATES
+#endif
+
+#ifdef TOP_K_SAMPLE_CANDIDATES
+static constexpr int TOP_K_SAMPLE     = 2048;
+static constexpr int TOP_K_CANDIDATES = 4096;
+static constexpr int TOP_K_SAMPLE_MIN   = 16384; // shorter rows are read whole
+static constexpr int TOP_K_SAMPLE_NROWS = 64;    // with fewer rows the passes are short and the search in one block is slower
+
+struct top_k_candidate {
+    uint32_t key;
+    int      col;
+};
+
+// prefix: the value of the given rank in the sample
+template<int BLOCK_SIZE>
+static __global__ void top_k_sample_threshold(
+        const float * __restrict__ src, top_k_radix_state * __restrict__ states, int ncols, int n_sample, int sample_rank) {
+    __shared__ uint32_t keys[TOP_K_SAMPLE];
+    __shared__ int      histogram[256];
+    __shared__ uint32_t prefix;
+    __shared__ int      rank;
+
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+    const float * row_src = src + (size_t) row * ncols;
+
+    for (int i = tid; i < n_sample; i += BLOCK_SIZE) {
+        keys[i] = top_k_float_to_ordered(row_src[(int64_t) i * ncols / n_sample]);
+    }
+    if (tid == 0) {
+        prefix = 0;
+        rank   = sample_rank;
+    }
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        histogram[tid] = 0;
+        __syncthreads();
+        const uint32_t mask = shift == 24 ? 0 : 0xFFFFFFFFU << (shift + 8);
+        for (int i = tid; i < n_sample; i += BLOCK_SIZE) {
+            if ((keys[i] & mask) == prefix) {
+                atomicAdd(&histogram[(keys[i] >> shift) & 255], 1);
+            }
+        }
+        __syncthreads();
+        if (tid == 0) {
+            int bin = 255;
+            while (bin > 0 && histogram[bin] < rank) {
+                rank -= histogram[bin--];
+            }
+            prefix |= (uint32_t) bin << shift;
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        states[row] = {prefix, 0, 0, 0};
+    }
+}
+
+// greater_count: how many values reach the threshold, the first TOP_K_CANDIDATES of them are listed
+template<int BLOCK_SIZE>
+static __global__ void top_k_list_candidates(
+        const float * __restrict__ src, top_k_radix_state * __restrict__ states, top_k_candidate * __restrict__ candidates,
+        int ncols, int block_cols, int blocks_per_row) {
+    const int row = blockIdx.x / blocks_per_row;
+    const int row_block = blockIdx.x % blocks_per_row;
+    const float * row_src = src + (size_t) row * ncols;
+    top_k_candidate * row_candidates = candidates + (size_t) row * TOP_K_CANDIDATES;
+    const uint32_t threshold = states[row].prefix;
+
+    const int64_t col_begin = (int64_t) row_block * block_cols;
+    const int64_t col_end   = min(col_begin + block_cols, (int64_t) ncols);
+    for (int64_t col = col_begin + threadIdx.x; col < col_end; col += BLOCK_SIZE) {
+        const uint32_t key = top_k_float_to_ordered(row_src[col]);
+        if (key >= threshold) {
+            const int pos = atomicAdd(&states[row].greater_count, 1);
+            if (pos < TOP_K_CANDIDATES) {
+                row_candidates[pos] = {key, (int) col};
+            }
+        }
+    }
+}
+
+// a radix search for the value of rank k over (key, column), which has no ties
+template<int BLOCK_SIZE>
+static __global__ void top_k_pick_candidates(
+        const float * __restrict__ src, const top_k_radix_state * __restrict__ states, const top_k_candidate * __restrict__ candidates,
+        int * __restrict__ dst, int ncols, int k) {
+    __shared__ uint64_t values[TOP_K_CANDIDATES];
+    __shared__ int      histogram[256];
+    __shared__ uint64_t prefix;
+    __shared__ int      rank;
+    __shared__ int      n_out;
+
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+    const float * row_src = src + (size_t) row * ncols;
+    const top_k_candidate * row_candidates = candidates + (size_t) row * TOP_K_CANDIDATES;
+    int * row_dst = dst + (size_t) row * k;
+
+    const int  n_candidates = states[row].greater_count;
+    const bool listed       = n_candidates >= k && n_candidates <= TOP_K_CANDIDATES;
+    const int  n            = listed ? n_candidates : ncols;
+
+    if (listed) {
+        for (int i = tid; i < n; i += BLOCK_SIZE) {
+            const top_k_candidate c = row_candidates[i];
+            values[i] = (uint64_t) c.key << 32 | (uint32_t) (ncols - 1 - c.col);
+        }
+    }
+    const auto value = [&](int i) -> uint64_t {
+        return listed ? values[i] : (uint64_t) top_k_float_to_ordered(row_src[i]) << 32 | (uint32_t) (ncols - 1 - i);
+    };
+
+    if (tid == 0) {
+        prefix = 0;
+        rank   = k;
+        n_out  = 0;
+    }
+    for (int shift = 56; shift >= 0; shift -= 8) {
+        histogram[tid] = 0;
+        __syncthreads();
+        const uint64_t mask = shift == 56 ? 0 : ~0ULL << (shift + 8);
+        for (int i = tid; i < n; i += BLOCK_SIZE) {
+            const uint64_t v = value(i);
+            if ((v & mask) == prefix) {
+                atomicAdd(&histogram[(v >> shift) & 255], 1);
+            }
+        }
+        __syncthreads();
+        if (tid == 0) {
+            int bin = 255;
+            while (bin > 0 && histogram[bin] < rank) {
+                rank -= histogram[bin--];
+            }
+            prefix |= (uint64_t) bin << shift;
+        }
+        __syncthreads();
+    }
+    for (int i = tid; i < n; i += BLOCK_SIZE) {
+        const uint64_t v = value(i);
+        if (v >= prefix) {
+            row_dst[atomicAdd(&n_out, 1)] = ncols - 1 - (int) (uint32_t) v;
+        }
+    }
+}
+
+// false: not for this shape
+static bool top_k_sample_cuda(
+        ggml_cuda_pool & pool,
+        const float * src, int * dst, int ncols, int64_t nrows, int k, cudaStream_t stream) {
+    constexpr int BLOCK_SIZE = 256;
+
+    // the threshold is aimed at the geometric mean of the fewest and the most candidates allowed
+    const int n_sample    = std::min(TOP_K_SAMPLE, std::max(1024, ncols / 64));
+    const int sample_rank = (int) (sqrt((double) k * TOP_K_CANDIDATES) * n_sample / ncols + 0.5);
+    if (nrows < TOP_K_SAMPLE_NROWS || ncols < TOP_K_SAMPLE_MIN || k > TOP_K_CANDIDATES / 8 || sample_rank < 8) {
+        return false;
+    }
+
+    const int blocks_per_row = std::min((ncols + 1023) / 1024, 64);
+    const int block_cols     = (int) (((int64_t) ncols + blocks_per_row * BLOCK_SIZE - 1) / (blocks_per_row * BLOCK_SIZE) * BLOCK_SIZE);
+
+    const int64_t chunk_nrows = ggml_cuda_chunk_nrows(TOP_K_CANDIDATES * sizeof(top_k_candidate), nrows);
+
+    ggml_cuda_pool_alloc<top_k_radix_state> states(pool, chunk_nrows);
+    ggml_cuda_pool_alloc<top_k_candidate>   candidates(pool, (size_t) chunk_nrows * TOP_K_CANDIDATES);
+
+    for (int64_t i = 0; i < nrows; i += chunk_nrows) {
+        const int iter_nrows = std::min(chunk_nrows, nrows - i);
+
+        top_k_sample_threshold<BLOCK_SIZE><<<iter_nrows, BLOCK_SIZE, 0, stream>>>(
+            src, states.get(), ncols, n_sample, sample_rank);
+        top_k_list_candidates<BLOCK_SIZE><<<iter_nrows * blocks_per_row, BLOCK_SIZE, 0, stream>>>(
+            src, states.get(), candidates.get(), ncols, block_cols, blocks_per_row);
+        top_k_pick_candidates<BLOCK_SIZE><<<iter_nrows, BLOCK_SIZE, 0, stream>>>(
+            src, states.get(), candidates.get(), dst, ncols, k);
+        CUDA_CHECK(cudaGetLastError());
+
+        src += (size_t) ncols * iter_nrows;
+        dst += (size_t) k     * iter_nrows;
+    }
+    return true;
+}
+#endif // TOP_K_SAMPLE_CANDIDATES
+
 static void top_k_radix_cuda(
         ggml_cuda_pool & pool,
         const float * src, int * dst, int ncols, int64_t nrows, int k, cudaStream_t stream) {
+#ifdef TOP_K_SAMPLE_CANDIDATES
+    if (top_k_sample_cuda(pool, src, dst, ncols, nrows, k, stream)) {
+        return;
+    }
+#endif // TOP_K_SAMPLE_CANDIDATES
+
     constexpr int BLOCK_SIZE = 256;
     constexpr int RADIX_BITS = 8;
     constexpr int NBINS = 1 << RADIX_BITS;

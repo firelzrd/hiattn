@@ -851,6 +851,10 @@ public:
     ggml_tensor * self_rel_pos     = nullptr; // I32 [n_kv,     n_batch]
     ggml_tensor * self_rel_pos_swa = nullptr; // I32 [n_kv_swa, n_batch]
 
+    // with one stream self_rel_pos is computed in the graph from these, instead of being uploaded
+    ggml_tensor * cell_pos = nullptr; // F32 [n_kv]       minus the position of each cell
+    ggml_tensor * tok_pos  = nullptr; // F32 [1, n_batch] the position of each token
+
     const uint32_t extent;
     const uint32_t extent_swa;
 
