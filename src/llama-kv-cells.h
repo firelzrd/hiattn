@@ -4,6 +4,7 @@
 #include "llama-cparams.h"
 
 #include <algorithm>
+#include <atomic>
 #include <bitset>
 #include <cassert>
 #include <cstdint>
@@ -71,6 +72,40 @@ struct llama_kv_rows_slice {
     llama_pos p_min = -1;
 };
 
+// the cells whose position or sequences changed, so that inputs built from the cells can be updated in place
+// a new epoch means the list was restarted: a reader that saw another epoch must rebuild in full
+// a copy gets a new epoch, so a reader never mistakes a restored state for the one it saw
+struct llama_kv_cells_log {
+    static constexpr size_t cap = 1u << 16;
+
+    uint64_t epoch = next();
+    std::vector<uint32_t> cells;
+
+    llama_kv_cells_log() = default;
+    llama_kv_cells_log(const llama_kv_cells_log &) : epoch(next()) {}
+    llama_kv_cells_log & operator=(const llama_kv_cells_log &) {
+        restart();
+        return *this;
+    }
+
+    void touch(uint32_t i) {
+        if (cells.size() >= cap) {
+            restart();
+        }
+        cells.push_back(i);
+    }
+
+    void restart() {
+        epoch = next();
+        cells.clear();
+    }
+
+    static uint64_t next() {
+        static std::atomic<uint64_t> n{0};
+        return ++n;
+    }
+};
+
 // meta information about KV cells that can be part of multiple sequences at the same time
 // TODO: add unit tests
 class llama_kv_cells {
@@ -88,6 +123,8 @@ public:
         has_shift = false;
 
         used.clear();
+
+        log.restart();
 
         for (uint32_t s = 0; s < LLAMA_MAX_SEQ; ++s) {
             seq_pos[s].clear();
@@ -147,25 +184,31 @@ public:
         return has_shift;
     }
 
-    // move cell isrc to idst (used during defrag)
-    //void mv(uint32_t isrc, uint32_t idst) {
-    //    assert(isrc < pos.size());
-    //    assert(idst < pos.size());
+    // the cells changed since the log epoch began
+    const llama_kv_cells_log & get_log() const {
+        return log;
+    }
 
-    //    assert(pos[idst] == -1);
-    //    assert(pos[isrc] != -1);
+    // move cell isrc to the empty cell idst
+    void mv(uint32_t isrc, uint32_t idst) {
+        assert(isrc < pos.size() && pos[isrc] != -1);
+        assert(idst < pos.size() && pos[idst] == -1);
 
-    //    pos  [idst] = pos  [isrc];
-    //    shift[idst] = shift[isrc];
-    //    seq  [idst] = seq  [isrc];
+        const auto p = pos  [isrc];
+        const auto e = ext  [isrc];
+        const auto d = shift[isrc];
+        const auto q = seq  [isrc];
 
-    //    pos  [isrc] = -1;
-    //    shift[isrc] =  0;
-    //    seq  [isrc].reset();
+        rm(isrc);
 
-    //    used.erase (isrc);
-    //    used.insert(idst);
-    //}
+        pos_set(idst, p);
+        ext_set(idst, e);
+
+        shift[idst] = d;
+        seq  [idst] = q;
+
+        seq_pos_add(idst);
+    }
 
     // copy the state of cells [i, i + n) (used for save/restore the state of the cells)
     llama_kv_cells cp(uint32_t i, uint32_t n) const {
@@ -230,6 +273,8 @@ public:
             ext[idx] = other.ext[j];
             seq[idx] = other.seq[j];
 
+            log.touch(idx);
+
             if (pos[idx] != -1) {
                 seq_pos_add(i + j);
             }
@@ -261,6 +306,8 @@ public:
             ext[idx] = other.ext[j];
             seq[idx] = other.seq[j];
 
+            log.touch(idx);
+
             if (pos[idx] != -1) {
                 seq_pos_add(idx);
             }
@@ -282,6 +329,8 @@ public:
         shift[i] = 0;
 
         used.erase(i);
+
+        log.touch(i);
     }
 
     // note: call only if the cell has seq_id
@@ -294,6 +343,8 @@ public:
 
         seq[i].reset(seq_id);
         seq_pos_dec(seq_id, i);
+
+        log.touch(i);
 
         if (seq[i].none()) {
             pos[i] = -1;
@@ -332,6 +383,10 @@ public:
     // return true if the cell becomes empty (i.e. it did not contain seq_id before the call)
     bool seq_keep(uint32_t i, llama_seq_id seq_id) {
         assert(i < pos.size());
+
+        if (seq[i].any()) {
+            log.touch(i);
+        }
 
         if (seq[i].test(seq_id)) {
             seq_pos_rm(i);
@@ -418,6 +473,8 @@ public:
 
         seq[i].set(seq_id);
         seq_pos_inc(seq_id, i);
+
+        log.touch(i);
     }
 
     // return the sequence id of this cell
@@ -558,11 +615,15 @@ public:
         pos[i] = p;
 
         used.insert(i);
+
+        log.touch(i);
     }
 
     void ext_set(uint32_t i, llama_kv_cell_ext p) {
         assert(i < ext.size());
         ext[i] = p;
+
+        log.touch(i);
     }
 
     // pos[i] = pos[i] + d
@@ -576,6 +637,8 @@ public:
 
         pos[i]   += d;
         shift[i] += d;
+
+        log.touch(i);
 
         has_shift = true;
 
@@ -608,6 +671,8 @@ public:
         pos[i]   /= d;
         shift[i] += p_old - pos[i];
 
+        log.touch(i);
+
         seq_pos_add(i);
 
         has_shift = true;
@@ -615,6 +680,8 @@ public:
 
 private:
     bool has_shift = false;
+
+    llama_kv_cells_log log;
 
     // set of indices of used cells (i.e. pos[i] != -1, allowed to not have any seq_id)
     std::set<uint32_t> used;

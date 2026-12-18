@@ -2312,6 +2312,18 @@ extern "C" {
             struct ggml_tensor * a,
             int32_t              n_kv_max);
 
+    // Mark the op as sliding-window attention of n_swa keys (0: none). The mask already holds the window, so a backend
+    // can ignore it; it tells that the K/V cells may be a ring and not in position order.
+    GGML_API void ggml_flash_attn_ext_set_window(
+            struct ggml_tensor * a,
+            int32_t              n_swa);
+
+    // A hint for backends that approximate attention: read the keys of the last n_near cells exactly. Exact backends
+    // ignore it.
+    GGML_API void ggml_flash_attn_ext_set_near(
+            struct ggml_tensor * a,
+            int32_t              n_near);
+
     GGML_API void ggml_flash_attn_ext_set_sinks(
             struct ggml_tensor * a,
             struct ggml_tensor * sinks);
@@ -2517,6 +2529,7 @@ extern "C" {
     // k:       [n_embd_idx, 1,          n_kv,    ne3 ]
     // weights: [n_head_idx, n_batch,    1,       ne3 ] !! prescaled !!
     // mask:    [n_kv,       n_batch,    1,       ne33] !! f16 !!
+    //       or [1,          n_batch,    1,       ne33] i32: a batch row sees the keys below this number (CPU and CUDA only)
     // res:     [n_kv,       n_batch,    1,       ne3 ]
     //
     // broadcast:
