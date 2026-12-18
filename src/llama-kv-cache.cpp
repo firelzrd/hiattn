@@ -2,6 +2,7 @@
 
 #include "llama-impl.h"
 #include "llama-io.h"
+#include "llama-memory-hybrid-idx.h"
 #include "llama-model.h"
 #include "llama-context.h"
 
@@ -135,6 +136,7 @@ llama_kv_cache::llama_kv_cache(
     GGML_ASSERT(n_stream == 1 || n_stream == n_seq_max);
 
     v_heads.resize(n_stream);
+    v_mixed.resize(n_stream);
     for (uint32_t s = 0; s < n_stream; ++s) {
         v_heads[s] = 0;
     }
@@ -217,6 +219,20 @@ llama_kv_cache::llama_kv_cache(
             auto * dev = model.dev_layer(il);
             buft = ggml_backend_dev_buffer_type(dev);
 
+            // long caches in host memory, with their newest cells in VRAM
+            // the keys of a sparse attention indexer only if the pooled ones, which every token reads, are also somewhere else
+            // HIATTN_PLANES: caches whose older cells are moved out of them when VRAM runs short
+            const auto on = [](const char * name) { return getenv(name) && atoi(getenv(name)) != 0; };
+            if (kv_size > 32768 && (on("HIATTN_OFFLOAD") ? !is_mla || llama_memory_hybrid_idx::pool_rows_allowed(hparams, n_seq_max)
+                                                         : on("HIATTN_PLANES") && !is_mla && !v_trans && n_stream == 1)) {
+                typedef ggml_backend_buffer_type_t (*paged_fn)(ggml_backend_dev_t);
+                ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+                auto fn = reg ? (paged_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_paged_buffer_type") : nullptr;
+                if (ggml_backend_buffer_type_t paged = fn ? fn(dev) : nullptr) {
+                    buft = paged;
+                }
+            }
+
             dev_name = ggml_backend_dev_name(dev);
         }
 
@@ -278,6 +294,19 @@ llama_kv_cache::llama_kv_cache(
         ggml_backend_buffer_t buf = ctxs_bufs.emplace(std::move(ctx), buft, "kv cache");
 
         LLAMA_LOG_INFO("%s: %10s KV buffer size = %8.2f MiB\n", __func__, ggml_backend_buffer_name(buf), ggml_backend_buffer_get_size(buf)/1024.0/1024.0);
+    }
+
+    // tell the backend where each layer is in the model: HIA reads more in shallow layers
+    for (const auto & layer : layers) {
+        typedef void (*layer_fn)(const ggml_tensor *, int, int);
+        if (!layer.k || !layer.k->buffer) {
+            continue;
+        }
+        auto * dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(layer.k->buffer));
+        auto * reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+        if (auto fn = reg ? (layer_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_cache_layer") : nullptr) {
+            fn(layer.k, (int) layer.il, (int) n_layer);
+        }
     }
 
     {
@@ -885,12 +914,20 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
                     ggml_backend_tensor_copy(layer.v_stream[ssrc], layer.v_stream[sdst]);
                 }
             }
+
+            cells_written(sdst, 0, get_size() - 1);
         }
     }
 
     if (do_shift) {
         if (!get_can_shift()) {
             GGML_ABORT("The current KV cache / model configuration does not support K-shift");
+        }
+
+        // indexed attention needs the cells in the order of the text without gaps
+        if (getenv("HIATTN")) {
+            lctx->synchronize();
+            updated = pack();
         }
 
         LLAMA_LOG_DEBUG("%s: applying K-shift\n", __func__);
@@ -920,6 +957,10 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
             }
 
             updated = true;
+
+            for (uint32_t s = 0; s < n_stream; ++s) {
+                cells_written(s, 0, get_size() - 1);
+            }
         }
 
         for (uint32_t s = 0; s < n_stream; ++s) {
@@ -1233,11 +1274,123 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
         }
     }
 
+    // attention that relies on the order of the cells has to know when it is lost
+    for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
+        const auto & cells = v_cells[sinfo.strm[s]];
+
+        bool mixed = cells.get_used() > sinfo.size() && v_mixed[sinfo.strm[s]];
+        for (const uint32_t i : sinfo.idxs[s]) {
+            mixed = mixed || (i > 0                && !cells.is_empty(i - 1) && cells.pos_get(i - 1) > cells.pos_get(i))
+                          || (i + 1 < cells.size() && !cells.is_empty(i + 1) && cells.pos_get(i + 1) < cells.pos_get(i));
+        }
+        v_mixed[sinfo.strm[s]] = mixed;
+    }
+
     // move the head at the end of the slot
     for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
         auto & head = v_heads[sinfo.strm[s]];
 
         head = sinfo.idxs[s].back() + 1;
+    }
+}
+
+bool llama_kv_cache::pack() {
+    // the data of another cache that shares the cells would stay behind
+    if (other || v_cells_impl.use_count() > 1 || n_stream > 1 || v_trans || swa_type != LLAMA_SWA_TYPE_NONE || v_mixed[0]) {
+        return false;
+    }
+
+    auto & cells = v_cells[0];
+
+    const uint32_t n_used = cells.get_used();
+    const uint32_t n_max  = cells.used_max_p1();
+
+    if (n_used == n_max) {
+        return false;
+    }
+
+    // runs of used cells that move
+    struct run { uint32_t from, to, n; };
+    std::vector<run> runs;
+
+    for (uint32_t i = 0, to = 0; i < n_max; ++i) {
+        if (cells.is_empty(i)) {
+            continue;
+        }
+        if (i != to) {
+            if (!runs.empty() && runs.back().from + runs.back().n == i) {
+                runs.back().n++;
+            } else {
+                runs.push_back({ i, to, 1 });
+            }
+        }
+        to++;
+    }
+
+    // all cells move towards the start: in this order no part is overwritten before it is read
+    std::vector<uint8_t> buf;
+    const auto move = [&](ggml_tensor * t) {
+        if (!t) {
+            return;
+        }
+        const size_t   row = t->nb[1];
+        const uint32_t n   = std::max<size_t>(1, (32u << 20)/row);
+
+        buf.resize(n*row);
+        for (const auto & r : runs) {
+            for (uint32_t i = 0; i < r.n; i += n) {
+                const size_t size = std::min(n, r.n - i)*row;
+                ggml_backend_tensor_get(t, buf.data(), (r.from + i)*row, size);
+                ggml_backend_tensor_set(t, buf.data(), (r.to   + i)*row, size);
+            }
+        }
+    };
+    for (const auto & layer : layers) {
+        move(layer.k_stream[0]);
+        move(layer.v_stream[0]);
+    }
+
+    for (const auto & r : runs) {
+        for (uint32_t i = 0; i < r.n; ++i) {
+            cells.mv(r.from + i, r.to + i);
+        }
+    }
+    v_heads[0] = n_used;
+
+    LLAMA_LOG_DEBUG("%s: %u cells in %zu runs moved\n", __func__, n_max - runs[0].from, runs.size());
+
+    cells_written(0, runs[0].to, get_size() - 1);
+
+    return true;
+}
+
+void llama_kv_cache::cells_written(uint32_t strm, uint32_t first, uint32_t last) const {
+    typedef void (*written_fn)(const ggml_tensor *, int64_t, int64_t, bool);
+
+    // no cell is left out and they follow the text
+    const bool in_order = !v_mixed[strm] && v_cells[strm].get_used() == v_cells[strm].used_max_p1();
+
+    for (const auto & layer : layers) {
+        ggml_tensor * k = layer.k_stream.empty() ? nullptr : layer.k_stream[strm];
+        if (!k || !k->buffer) {
+            continue;
+        }
+        auto * dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(k->buffer));
+        auto * reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+        if (auto fn = reg ? (written_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_cache_written") : nullptr) {
+            fn(k, first, last, in_order);
+        }
+    }
+}
+
+void llama_kv_cache::cells_written(const slot_info & sinfo) const {
+    if (other) {
+        return;
+    }
+
+    for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
+        const auto [first, last] = std::minmax_element(sinfo.idxs[s].begin(), sinfo.idxs[s].end());
+        cells_written(sinfo.strm[s], *first, *last);
     }
 }
 
@@ -1919,6 +2072,136 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
     }
 }
 
+// LLAMA_INPUT_STEP: 0 rebuilds one-token masks and relative positions in full, 1 (default) updates them in place,
+// 2 updates them in place and checks every update against a full rebuild
+static int input_step_mode() {
+    static const int mode = [] {
+        const char * e = getenv("LLAMA_INPUT_STEP");
+        return e ? atoi(e) : 1;
+    }();
+    return mode;
+}
+
+// in check mode, compare the in-place update (in the shadow) with the full rebuild
+template<typename S>
+static void input_shadow_check(const S & sh, bool stepped, const void * full, size_t n, const char * what) {
+    if (!stepped || sh.data.size() != n) {
+        return;
+    }
+    static long checks = 0, bad = 0;
+    checks++;
+    if (memcmp(sh.data.data(), full, n) != 0) {
+        bad++;
+        LLAMA_LOG_ERROR("%s: in-place %s differs from the full rebuild (%ld of %ld)\n", __func__, what, bad, checks);
+    } else if (checks == 1 || checks % 1000 == 0) {
+        LLAMA_LOG_WARN("%s: %ld in-place %s updates checked, %ld differ\n", __func__, checks, what, bad);
+    }
+}
+
+template<typename S>
+static void input_shadow_save(S & sh, const llama_kv_cells_log & log, const llama_ubatch * ubatch, int64_t n_kv, int32_t param, const void * data, size_t n) {
+    sh.epoch = log.epoch;
+    sh.at    = log.cells.size();
+    sh.seq   = ubatch->seq_id[0][0];
+    sh.pos   = ubatch->pos[0];
+    sh.n_kv  = n_kv;
+    sh.param = param;
+    sh.data.assign((const uint8_t *) data, (const uint8_t *) data + n);
+}
+
+template<typename T>
+static void attn_mask_step(const llama_kv_cells & cells, T * data, size_t at, llama_pos p_prev, llama_seq_id seq_id, llama_pos p1, int64_t n_kv) {
+    const auto put = [&](uint32_t j) {
+        if (j < n_kv) {
+            const bool keep = !cells.is_empty(j) && cells.seq_has(j, seq_id) && cells.pos_get(j) <= p1;
+            data[j] = llama_cast<T>(keep ? 0.0f : -INFINITY);
+        }
+    };
+
+    // the cells that changed
+    const auto & log = cells.get_log();
+    for (size_t k = at; k < log.cells.size(); ++k) {
+        put(log.cells[k]);
+    }
+
+    // the cells of the sequence that the step from p_prev to p1 uncovers
+    const auto & sp = cells.seq_pos_get(seq_id);
+    for (auto it = sp.upper_bound({ p_prev, std::numeric_limits<uint32_t>::max() }); it != sp.end() && it->first <= p1; ++it) {
+        put(it->second);
+    }
+}
+
+bool llama_kv_cache::set_input_attn_mask_step(ggml_tensor * dst, const llama_ubatch * ubatch) const {
+    auto & sh = shadow_mask;
+
+    const llama_seq_id seq_id = ubatch->seq_id[0][0];
+    const llama_pos    p1     = ubatch->pos[0];
+    const int64_t      n_kv   = dst->ne[0];
+
+    const auto & cells = v_cells[seq_to_stream[seq_id]];
+
+    if (sh.epoch != cells.get_log().epoch || sh.seq != seq_id || sh.n_kv != n_kv || sh.param != dst->type ||
+        p1 < sh.pos || sh.data.size() != ggml_nbytes(dst)) {
+        return false;
+    }
+
+    if (dst->type == GGML_TYPE_F16) {
+        attn_mask_step(cells, (ggml_fp16_t *) sh.data.data(), sh.at, sh.pos, seq_id, p1, n_kv);
+    } else {
+        attn_mask_step(cells, (float *)       sh.data.data(), sh.at, sh.pos, seq_id, p1, n_kv);
+    }
+
+    sh.at  = cells.get_log().cells.size();
+    sh.pos = p1;
+
+    memcpy(dst->data, sh.data.data(), sh.data.size());
+
+    return true;
+}
+
+bool llama_kv_cache::set_input_relative_pos_step(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const {
+    auto & sh = shadow_rel;
+
+    const llama_seq_id seq_id = ubatch->seq_id[0][0];
+    const llama_pos    p1     = ubatch->pos[0];
+    const int64_t      n_kv   = dst->ne[0];
+
+    const auto & cells = v_cells[seq_to_stream[seq_id]];
+
+    // the step finds the cells whose distance changes through the cells of the sequence, so every cell must be in it
+    if (sh.epoch != cells.get_log().epoch || sh.seq != seq_id || sh.n_kv != n_kv || sh.param != (int32_t) extent ||
+        p1 < sh.pos || sh.data.size() != ggml_nbytes(dst) || cells.get_used() != cells.seq_n_cells(seq_id)) {
+        return false;
+    }
+
+    int32_t * data = (int32_t *) sh.data.data();
+
+    const auto put = [&](uint32_t j) {
+        if (j < n_kv) {
+            const int64_t distance = cells.is_empty(j) ? -1 : int64_t(p1) - cells.pos_get(j);
+            data[j] = distance >= 0 && distance < extent ? distance : extent;
+        }
+    };
+
+    const auto & log = cells.get_log();
+    for (size_t k = sh.at; k < log.cells.size(); ++k) {
+        put(log.cells[k]);
+    }
+
+    // the cells whose distance was below the extent, or turns non-negative
+    const auto & sp = cells.seq_pos_get(seq_id);
+    for (auto it = sp.lower_bound({ sh.pos - (llama_pos) extent + 1, 0 }); it != sp.end() && it->first <= p1; ++it) {
+        put(it->second);
+    }
+
+    sh.at  = log.cells.size();
+    sh.pos = p1;
+
+    ggml_backend_tensor_set(dst, sh.data.data(), 0, sh.data.size());
+
+    return true;
+}
+
 void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const {
     // fill the cell rows of each slice
     if (attn_mask.rows && attn_mask.rows->buffer) {
@@ -1980,10 +2263,27 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
             /*.block_uniform    =*/ attn_mask.block_uniform,
         };
 
+        // one token of one sequence with a plain causal mask: rewrite only the cells that changed
+        const bool steppable = input_step_mode() > 0 && ubatch->n_tokens == 1 && n_stream == 1 && !rows && causal_attn &&
+            swa_type == LLAMA_SWA_TYPE_NONE && !hparams.use_alibi && !ubatch->is_pos_2d() && !attn_mask.block_uniform &&
+            ggml_nelements(dst) == n_kv && (dst->type == GGML_TYPE_F16 || dst->type == GGML_TYPE_F32);
+
+        const bool stepped = steppable && set_input_attn_mask_step(dst, ubatch);
+        if (stepped && input_step_mode() < 2) {
+            return;
+        }
+
         if (dst->type == GGML_TYPE_F16) {
             set_input_attn_mask_impl<ggml_fp16_t>(args, (ggml_fp16_t *) dst->data, causal_attn);
         } else {
             set_input_attn_mask_impl<float>(args, (float *) dst->data, causal_attn);
+        }
+
+        if (steppable) {
+            input_shadow_check(shadow_mask, stepped, dst->data, ggml_nbytes(dst), "mask");
+            input_shadow_save(shadow_mask, v_cells[seq_to_stream[ubatch->seq_id[0][0]]].get_log(), ubatch, n_kv, dst->type, dst->data, ggml_nbytes(dst));
+        } else {
+            shadow_mask.epoch = 0;
         }
 
         //const int64_t t_end = ggml_time_us();
@@ -2142,9 +2442,56 @@ bool llama_kv_cache::has_cell_ext() const {
     return hparams.n_pos_per_embd() > 1 || hparams.ple_n_heads > 0;
 }
 
+// minus the position of each cell; the empty cells get a large value, so they are far from every token
+void llama_kv_cache::set_input_cell_pos(ggml_tensor * dst, const llama_ubatch * ubatch) const {
+    GGML_ASSERT(dst->type == GGML_TYPE_F32 && n_stream == 1);
+    GGML_UNUSED(ubatch);
+
+    auto & sh = shadow_cell;
+
+    const auto & cells = v_cells[0];
+    const auto & log   = cells.get_log();
+
+    const int64_t n_kv = dst->ne[0];
+
+    const auto value = [&](uint32_t j) {
+        return cells.is_empty(j) ? float(1 << 24) : -float(cells.pos_get(j));
+    };
+
+    const bool stepped = input_step_mode() > 0 && sh.epoch == log.epoch && sh.n_kv == n_kv;
+    if (stepped) {
+        float * data = (float *) sh.data.data();
+        for (size_t k = sh.at; k < log.cells.size(); ++k) {
+            if (log.cells[k] < n_kv) {
+                data[log.cells[k]] = value(log.cells[k]);
+            }
+        }
+    }
+    if (!stepped || input_step_mode() > 1) {
+        std::vector<float> full(n_kv);
+        for (int64_t j = 0; j < n_kv; ++j) {
+            full[j] = value(j);
+        }
+        input_shadow_check(sh, stepped, full.data(), ggml_nbytes(dst), "cell positions");
+        sh.data.assign((const uint8_t *) full.data(), (const uint8_t *) full.data() + ggml_nbytes(dst));
+    }
+    sh.epoch = log.epoch;
+    sh.at    = log.cells.size();
+    sh.n_kv  = n_kv;
+
+    ggml_backend_tensor_set(dst, sh.data.data(), 0, sh.data.size());
+}
+
 void llama_kv_cache::set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const {
     GGML_ASSERT(dst->type == GGML_TYPE_I32);
     const int64_t n_kv = dst->ne[0];
+
+    const bool steppable = input_step_mode() > 0 && ubatch->n_tokens == 1 && ggml_nelements(dst) == n_kv;
+
+    const bool stepped = steppable && set_input_relative_pos_step(dst, ubatch, extent);
+    if (stepped && input_step_mode() < 2) {
+        return;
+    }
     std::vector<int32_t> data(n_kv * ubatch->n_tokens);
     for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
         const auto & cells = v_cells.at(seq_to_stream.at(ubatch->seq_id[i][0]));
@@ -2154,6 +2501,13 @@ void llama_kv_cache::set_input_relative_pos(ggml_tensor * dst, const llama_ubatc
         }
     }
     ggml_backend_tensor_set(dst, data.data(), 0, ggml_nbytes(dst));
+
+    if (steppable) {
+        input_shadow_check(shadow_rel, stepped, data.data(), ggml_nbytes(dst), "relative positions");
+        input_shadow_save(shadow_rel, v_cells.at(seq_to_stream.at(ubatch->seq_id[0][0])).get_log(), ubatch, n_kv, extent, data.data(), ggml_nbytes(dst));
+    } else {
+        shadow_rel.epoch = 0;
+    }
 }
 
 void llama_kv_cache::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const {
@@ -2769,6 +3123,7 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
         //       only ext.tok and the M-RoPE 2D position round-trip through it
         //       see: https://github.com/ggml-org/llama.cpp/pull/16825#issuecomment-3460868350
         apply_ubatch(sinfo, ubatch);
+        cells_written(sinfo);
 
         // apply_ubatch() takes the 2D position from the ubatch, and that ubatch is built with this
         // cache's own n_pos_per_embd. a cache that does not use M-RoPE itself but mirrors one that
@@ -2839,6 +3194,10 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
         sinfo.idxs[0].resize(cell_count);
         for (uint32_t i = 0; i < cell_count; ++i) {
             sinfo.idxs[0][i] = i;
+        }
+
+        if (cell_count > 0) {
+            cells_written(strm, 0, cell_count - 1);
         }
 
         head = 0;
@@ -3188,6 +3547,7 @@ bool llama_kv_cache_context::apply() {
     }
 
     kv->apply_ubatch(sinfos[i_cur], ubatches[i_cur]);
+    kv->cells_written(sinfos[i_cur]);
     n_kv      = kv->get_n_kv(sinfos[i_cur]);
     n_kv_rows = kv->get_n_kv_rows(ubatches[i_cur]);
 
@@ -3287,6 +3647,10 @@ void llama_kv_cache_context::set_input_kpool(ggml_tensor * pool_idxs, ggml_tenso
 
 void llama_kv_cache_context::set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const {
     kv->set_input_relative_pos(dst, ubatch, extent);
+}
+
+void llama_kv_cache_context::set_input_cell_pos(ggml_tensor * dst, const llama_ubatch * ubatch) const {
+    kv->set_input_cell_pos(dst, ubatch);
 }
 
 void llama_kv_cache_context::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const {

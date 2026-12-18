@@ -109,6 +109,17 @@ public:
     const stale_pos_t & mem_idx_stale_get() const { return mem_idx_stale; }
     void mem_idx_stale_clear() { mem_idx_stale.fill(POS_CLEAN); }
 
+    // whether a context can use pool_rows: one sequence, pools in cache order. LLAMA_QSA_PLAIN=0 turns it off
+    static bool pool_rows_allowed(const llama_hparams & hparams, uint32_t n_seq_max);
+
+    // the pooled keys of a layer once more, without gaps: pool i of the only sequence is row i, the last row is for padding
+    // nullptr when not allowed
+    ggml_tensor * get_pool_rows(int32_t il) const;
+    bool          has_pool_rows() const { return !pool_rows.empty(); }
+
+    // whether pool_rows holds every pool: false after a ubatch that used the lists of the pools
+    bool pool_rows_valid = false;
+
 private:
     // forget seq_id (all of it if seq_id < 0) in every cache at once, so a failed restore cannot leave the caches out of step
     // seq_id < 0 drops the whole context, as the caches themselves do on a failed restore
@@ -130,6 +141,9 @@ private:
     llama_pos mem_idx_stale_pos(llama_seq_id seq_id, llama_pos p0) const;
 
     stale_pos_t mem_idx_stale = stale_pos_clean();
+
+    std::map<int32_t, ggml_tensor *> pool_rows;
+    llama_memory_bufs pool_rows_bufs;
 };
 
 class llama_memory_hybrid_idx_context : public llama_memory_hybrid_context {
@@ -193,12 +207,22 @@ public:
     // glm5-next and qwen4exp, complete pools of kpool cells per sequence, scored as whole pools.
     uint32_t get_n_kpool    () const; // Padded pool count, where the last pool is always unused.
     uint32_t get_n_kpool_new() const; // Pools to re-pool this ubatch, padded to a stable bound, never below 1.
+    // Whether one sequence fills the cells in order, so that pool i is the cells kpool*i .. kpool*i + kpool - 1.
+    // The graph then needs no lists of the pools, whose update costs O(n_ctx) per token.
+    bool get_kpool_plain() const;
+    ggml_tensor * get_pool_rows(int32_t il) const; // see llama_memory_hybrid_idx::get_pool_rows
     kpool_access get_kpool_access(ggml_context * ctx, int32_t il, int64_t n_embd) const;
     // sel_mask (F32 [n_sel, 1, 1, n_tokens], can be null): 0 for the live selection slots, -inf for the dead ones
     // new_pool_pos (I32 [4*n_new]): M-RoPE position of each new pool's first member, for pooled keys rotated at pooling time
     void set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
                          ggml_tensor * sel_mask, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
                          const llama_ubatch * ubatch, ggml_tensor * new_pool_pos = nullptr) const;
+    // set_input_kpool for get_kpool_plain: without the lists of the pools
+    // new_pool_row (I64 [n_new]): the row of pool_rows for each new pooled key
+    // pool_mask: F16 [n_pool, n_tokens], or I32 [1, n_tokens] for the number of pools that each token sees
+    void set_input_kpool_plain(ggml_tensor * pool_mask, ggml_tensor * tail_idxs, ggml_tensor * new_pool_idxs,
+                               ggml_tensor * new_pool_rep, ggml_tensor * new_pool_row, ggml_tensor * new_pool_pos,
+                               const llama_ubatch * ubatch) const;
 
 private:
     llama_memory_hybrid_idx * mem = nullptr;
@@ -231,6 +255,9 @@ private:
 
     // Whether this context tracks k-pool states.
     bool kpool_track() const;
+
+    // Whether get_kpool_plain can be true: the reserved graph has the shape of the plain one then.
+    bool kpool_plain_allowed() const;
 
     // Positions each sequence must re-pool from, cleared only after the first ubatch succeeds
     llama_memory_hybrid_idx::stale_pos_t mem_idx_stale_batch = llama_memory_hybrid_idx::stale_pos_clean();

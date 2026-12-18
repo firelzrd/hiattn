@@ -4,6 +4,8 @@
 #include "fattn-tile.cuh"
 #include "fattn-vec.cuh"
 #include "fattn.cuh"
+#include "hiattn.h"
+#include "hiattn-rows.h"
 
 #if !defined(GGML_USE_MUSA)
 
@@ -901,6 +903,11 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
     bool need_f16_K = false;
     bool need_f16_V = false;
 
+    // indexed attention reads the cache as it is: no room for an f16 copy of all of it
+    if (ggml_cuda_hiattn_takes(dst)) {
+        return ggml_nbytes(dst);
+    }
+
     switch (kernel) {
         case BEST_FATTN_KERNEL_TILE:
         case BEST_FATTN_KERNEL_MMA_F16:
@@ -916,14 +923,164 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
             break;
     }
 
+    ggml_tensor op = *dst;
+    ggml_tensor Kr, Vr;
+    if (ggml_cuda_rows_takes(dst)) {
+        // f16 copies of the gathered cells only
+        ggml_cuda_rows_shape(dst, &Kr, &Vr);
+        op.src[1] = &Kr;
+        op.src[2] = &Vr;
+    }
+
     const ggml_cuda_flash_attn_ext_f16_extra_data f16_extra =
-        ggml_cuda_flash_attn_ext_get_f16_extra_data(dst, need_f16_K, need_f16_V);
+        ggml_cuda_flash_attn_ext_get_f16_extra_data(&op, need_f16_K, need_f16_V);
 
     return f16_extra.end - (uintptr_t) dst->data;
 }
 
+// the mask [n_kv, n_tok, n_head] that adds the indexed bias of each head to the mask shared by all heads
+static __global__ void flash_attn_fold_bias(half * out, const half * mask, const int64_t s31, const fattn_bias_indexed bias,
+        const int n_kv, const int n_tok, const int n_head) {
+    const int64_t n = int64_t(n_kv)*n_tok*n_head;
+    for (int64_t i = int64_t(blockIdx.x)*blockDim.x + threadIdx.x; i < n; i += int64_t(gridDim.x)*blockDim.x) {
+        const int key   = i % n_kv;
+        const int query = (i / n_kv) % n_tok;
+        const int head  = i / (int64_t(n_kv)*n_tok);
+        out[i] = __float2half(bias.for_head(0, head).add(__half2float(mask[query*s31 + key]), query, key));
+    }
+}
+
+// GGML_CUDA_FA_FOLD_BIAS=1: prompts with an indexed bias use the MMA kernel, which does not implement the bias:
+// a few queries at a time, with the bias added to a mask per head
+static bool ggml_cuda_flash_attn_ext_fold_bias(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    static const bool enabled = getenv("GGML_CUDA_FA_FOLD_BIAS") && atoi(getenv("GGML_CUDA_FA_FOLD_BIAS")) != 0;
+
+    const ggml_tensor * Q    = dst->src[0];
+    const ggml_tensor * K    = dst->src[1];
+    const ggml_tensor * V    = dst->src[2];
+    const ggml_tensor * mask = dst->src[3];
+    const ggml_tensor * bias = dst->src[6];
+    const ggml_tensor * idxs = dst->src[7];
+
+    float logit_softcap;
+    memcpy(&logit_softcap, (const float *) dst->op_params + 2, sizeof(float));
+
+    if (!enabled || !turing_mma_available(ggml_cuda_info().devices[ctx.device].cc) || Q->ne[1] == 1 || Q->ne[3] != 1 ||
+            logit_softcap != 0.0f || dst->src[5] || !mask || mask->ne[2] != 1 || mask->ne[3] != 1 ||
+            !ggml_is_contiguously_allocated(K) || !ggml_is_contiguously_allocated(V)) {
+        return false;
+    }
+
+    cudaStream_t stream = ctx.stream();
+
+    // K and V once for all pieces, where the kernel would put them
+    const ggml_cuda_flash_attn_ext_f16_extra_data extra = ggml_cuda_flash_attn_ext_get_f16_extra_data(dst, true, true);
+    const auto to_f16 = [&](const ggml_tensor * t, const uintptr_t at) {
+        ggml_tensor r = *t;
+        if (t->type != GGML_TYPE_F16) {
+            ggml_get_to_fp16_cuda(t->type)(t->data, (half *) at, ggml_nelements(t), stream);
+            const size_t bs = ggml_blck_size(t->type);
+            const size_t ts = ggml_type_size(t->type);
+            r.type  = GGML_TYPE_F16;
+            r.data  = (void *) at;
+            r.nb[0] = sizeof(half);
+            for (int i = 1; i < 4; i++) {
+                r.nb[i] = t->nb[i]*bs*sizeof(half)/ts;
+            }
+            r.view_src = nullptr;
+        }
+        return r;
+    };
+    ggml_tensor Kf = to_f16(K, extra.K);
+    ggml_tensor Vf = to_f16(V, extra.V);
+
+    constexpr int64_t n_piece = 64;
+    const int64_t n_kv   = K->ne[1];
+    const int64_t n_head = Q->ne[2];
+
+    ggml_cuda_pool_alloc<half> folded(ctx.pool(), n_kv*n_piece*n_head);
+
+    for (int64_t t0 = 0; t0 < Q->ne[1]; t0 += n_piece) {
+        const int64_t n = std::min(n_piece, Q->ne[1] - t0);
+
+        const fattn_bias_indexed b = {
+            (const float   *) bias->data + t0*bias->ne[0]*bias->ne[1],
+            (const int32_t *) idxs->data + t0*idxs->ne[0], bias->ne[0], idxs->ne[0], bias->ne[0]*bias->ne[1] };
+
+        constexpr int block = 256;
+        const int blocks = std::min<int64_t>(65535, (n_kv*n*n_head + block - 1)/block);
+        flash_attn_fold_bias<<<blocks, block, 0, stream>>>(folded.ptr,
+            (const half *) ((const char *) mask->data + t0*mask->nb[1]), mask->nb[1]/sizeof(half), b, n_kv, n, n_head);
+        CUDA_CHECK(cudaGetLastError());
+
+        ggml_tensor Qp = *Q;
+        Qp.ne[1] = n;
+        Qp.data  = (char *) Q->data + t0*Q->nb[1];
+
+        ggml_tensor Mp = *mask;
+        Mp.data  = folded.ptr;
+        Mp.ne[0] = n_kv; Mp.ne[1] = n; Mp.ne[2] = n_head; Mp.ne[3] = 1;
+        Mp.nb[0] = sizeof(half);
+        for (int i = 1; i < 4; i++) {
+            Mp.nb[i] = Mp.nb[i - 1]*Mp.ne[i - 1];
+        }
+
+        ggml_tensor out = *dst;
+        out.ne[2]  = n;
+        out.data   = (char *) dst->data + t0*dst->nb[2];
+        out.src[0] = &Qp;
+        out.src[1] = &Kf;
+        out.src[2] = &Vf;
+        out.src[3] = &Mp;
+        out.src[6] = nullptr;
+        out.src[7] = nullptr;
+        ggml_set_op_params_i32(&out, 4, 0); // no sparse key set
+        ggml_cuda_flash_attn_ext_mma_f16(ctx, &out);
+    }
+    return true;
+}
+
 void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_set_device(ctx.device);
+    if (ggml_cuda_rows_takes(dst)) {
+        // dst has no room to convert the cells where they are
+        GGML_ASSERT(ggml_cuda_rows_run(ctx, dst, ggml_cuda_flash_attn_ext));
+        return;
+    }
+    const ggml_tensor * K = dst->src[1];
+    const ggml_tensor * V = dst->src[2];
+    const bool left_over = dst->src[0]->ne[1] == 1 ? ggml_cuda_hiattn_applies_any(K->ne[1]) : ggml_cuda_hiattn_prompt_applies(K->ne[1]);
+    if ((K->type != GGML_TYPE_F16 || V->type != GGML_TYPE_F16) && left_over &&
+            ggml_cuda_get_best_fattn_kernel(ctx.device, dst) != BEST_FATTN_KERNEL_VEC) {
+        // an op left over from indexed attention: dst has no room for the f16 copies
+        GGML_ASSERT(ggml_is_contiguously_allocated(K) && ggml_is_contiguously_allocated(V));
+        ggml_cuda_pool_alloc<half> bufs[2] = { {ctx.pool(), (size_t) ggml_nelements(K)}, {ctx.pool(), (size_t) ggml_nelements(V)} };
+        ggml_tensor kv[2] = { *K, *V };
+        for (int s = 0; s < 2; s++) {
+            ggml_tensor & t = kv[s];
+            const size_t bs = ggml_blck_size(t.type);
+            const size_t ts = ggml_type_size(t.type);
+            if (t.type == GGML_TYPE_F16) {
+                continue;
+            }
+            ggml_get_to_fp16_cuda(t.type)(t.data, bufs[s].ptr, ggml_nelements(&t), ctx.stream());
+            t.type  = GGML_TYPE_F16;
+            t.data  = bufs[s].ptr;
+            t.nb[0] = sizeof(half);
+            for (int i = 1; i < 4; i++) {
+                t.nb[i] = t.nb[i]*bs*sizeof(half)/ts;
+            }
+            t.view_src = nullptr;
+        }
+        ggml_tensor op = *dst;
+        op.src[1] = &kv[0];
+        op.src[2] = &kv[1];
+        ggml_cuda_flash_attn_ext(ctx, &op);
+        return;
+    }
+    if (ggml_flash_attn_ext_bias_is_indexed(dst) && ggml_cuda_flash_attn_ext_fold_bias(ctx, dst)) {
+        return;
+    }
     switch (ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst)) {
         case BEST_FATTN_KERNEL_NONE:
             GGML_ABORT("fatal error");

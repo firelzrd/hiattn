@@ -232,6 +232,14 @@ public:
     // emplace the ubatch context into slot: [sinfo.idxs[0...ubatch.n_tokens - 1]]
     void apply_ubatch(const slot_info & sinfo, const llama_ubatch & ubatch);
 
+    // tell the backend which cells are about to change: data it derives from older cells stays valid
+    void cells_written(uint32_t strm, uint32_t first, uint32_t last) const;
+    void cells_written(const slot_info & sinfo) const;
+
+    // move the cells together, so that none is empty before the last one that is used
+    // return false if nothing was moved
+    bool pack();
+
     //
     // input API
     //
@@ -259,6 +267,7 @@ public:
     void set_input_kpool(ggml_tensor * pool_idxs, ggml_tensor * pool_pos, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
             const llama_ubatch * ubatch, const slot_info & sinfo, uint32_t kpool, uint32_t n_kv) const;
     void set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const;
+    void set_input_cell_pos    (ggml_tensor * dst, const llama_ubatch * ubatch) const;
 
     // true if llama_kv_cell_ext holds information that has to survive a state save/restore
     bool has_cell_ext() const;
@@ -332,9 +341,33 @@ private:
     // ggml contexts for the KV cache along with the allocated backend buffers:
     llama_memory_bufs ctxs_bufs;
 
+    // the last one-token mask or relative positions, kept so the next token only rewrites the cells that changed
+    // valid while the cells log is in the same epoch (see llama_kv_cells_log)
+    struct input_shadow {
+        uint64_t     epoch = 0;
+        size_t       at    = 0;  // cells log entries already applied
+        llama_seq_id seq   = -1;
+        llama_pos    pos   = -1;
+        int64_t      n_kv  = -1;
+        int32_t      param = -1; // mask type or relative position extent
+        std::vector<uint8_t> data;
+    };
+
+    mutable input_shadow shadow_mask;
+    mutable input_shadow shadow_rel;
+
+    // one-token updates in place, false if the shadow cannot be used
+    bool set_input_attn_mask_step  (ggml_tensor * dst, const llama_ubatch * ubatch) const;
+    bool set_input_relative_pos_step(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const;
+
+    mutable input_shadow shadow_cell;
+
     // the current index from where we start searching for a free slot in the ring buffer of KV cells (see find_slot())
     // note: this is not part of the KV state and it's only used to speed-up the find_slot() method
     std::vector<uint32_t> v_heads;
+
+    // per stream: a cell was written before one of an earlier position. Holds until all cells are written anew
+    std::vector<bool> v_mixed;
 
     // TODO: temporary until we refactor to be able to share the same cells between 2 kv caches [TAG_KV_CACHE_SHARE_CELLS]
     llama_kv_cache * other;
@@ -469,6 +502,7 @@ public:
     void set_input_kpool(ggml_tensor * pool_idxs, ggml_tensor * pool_pos, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
             const llama_ubatch * ubatch, uint32_t kpool) const;
     void set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const;
+    void set_input_cell_pos    (ggml_tensor * dst, const llama_ubatch * ubatch) const;
 
     // see llama_kv_cache::get_prev_tokens()
     void get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const;

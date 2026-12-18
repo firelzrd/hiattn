@@ -1,103 +1,75 @@
-# llama.cpp
+# hiattn: HIA (Hierarchical Indexed Attention) for llama.cpp and QEngine
 
-![llama.cpp](https://raw.githubusercontent.com/ggml-org/llama-brand/refs/heads/master/logo/svg/cover/llama-cpp/cover-llama-cpp-dark.svg)
+[Paper (English, PDF)](https://github.com/firelzrd/hiattn/releases/latest/download/hia_en.pdf) | [Paper (Japanese, PDF)](https://github.com/firelzrd/hiattn/releases/latest/download/hia_ja.pdf) | [Models (Hugging Face)](https://huggingface.co/collections/firelzrd/hia-hierarchical-indexed-attention-6b274da0021e7a0c44bd673e) | [Documentation](docs/hiattn.md)
 
-<div align="center">
+HIA makes long-context generation faster on CUDA GPUs, with no training and no conversion of the model. Full attention reads every cell of the KV cache for every token. HIA keeps an index of the older cells, reads exactly only the cells that matter for the token, and lets summaries stand in for the rest, in the same softmax. When VRAM runs short, it moves older cells to RAM step by step, so a context of a million tokens fits on one 24 GB GPU.
 
-<b>LLM inference in C/C++</b>
+This repository holds two implementations of HIA, one per branch:
 
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://opensource.org/licenses/MIT)
-[![Release](https://img.shields.io/github/v/release/ggml-org/llama.cpp?color=brightgreen)](https://github.com/ggml-org/llama.cpp/releases?q=tag:v1)
-[![Nightly](https://img.shields.io/github/v/release/ggml-org/llama.cpp?label=nightly&filter=b*&color=orange)](https://github.com/ggml-org/llama.cpp/releases?q=b)
-[![Server](https://img.shields.io/github/actions/workflow/status/ggml-org/llama.cpp/server.yml?label=Server)](https://github.com/ggml-org/llama.cpp/actions/workflows/server.yml)
-[![Docker](https://img.shields.io/github/actions/workflow/status/ggml-org/llama.cpp/docker.yml?label=Docker)](https://github.com/ggml-org/llama.cpp/actions/workflows/docker.yml)
-[![Winget](https://img.shields.io/github/actions/workflow/status/ggml-org/llama.cpp/winget.yml?label=Winget)](https://github.com/ggml-org/llama.cpp/actions/workflows/winget.yml)
+| Branch | Engine | Models |
+|---|---|---|
+| `hia` (this one) | [llama.cpp](https://github.com/ggml-org/llama.cpp) with HIA added to its CUDA backend. Everything else is llama.cpp as it was; its README is [README-llama.cpp.md](README-llama.cpp.md). | models with full-attention layers, no per-model code |
+| [`hia-qengine`](https://github.com/firelzrd/hiattn/tree/hia-qengine) | [QEngine](https://github.com/bpx03/QEngine) with HIA added to its Inkling-2-Mini engine: two GPUs, speculative decoding, several conversations ([below](#hia-in-qengine)) | Inkling-2-Mini |
 
-[v1.0.0](https://huggingface.co/blog/ggml-org/llama-cpp-v1) / [ggml](https://github.com/ggml-org/ggml) / [ops](https://github.com/ggml-org/llama.cpp/blob/master/docs/ops.md) / [maintainer PRs](https://github.com/ggml-org/llama.cpp/pulls?q=is%3Apr%20is%3Aopen%20draft%3AFalse%20(author%3Asanmai%20OR%20author%3Argerganov%20OR%20author%3AKitaitiMakoto%20OR%20author%3Adanbev%20OR%20author%3Aaldehir%20OR%20author%3Amax-krasnyansky%20OR%20author%3ACISC%20OR%20author%3Aggerganov%20OR%20author%3Aam17an%20OR%20author%3Ajhen0409%20OR%20author%3Abartowski1182%20OR%20author%3Anikwen%20OR%20author%3Ahipudding%20OR%20author%3Aravi9%20OR%20author%3AServeurpersoCom%20OR%20author%3Athelittlefireman%20OR%20author%3Apwilkin%20OR%20author%3Areeselevine%20OR%20author%3Angxson%20OR%20author%3Ajeffbolznv%20OR%20author%3Amarty1885%20OR%20author%3A0cc4m%20OR%20author%3ATitaniumtown%20OR%20author%3Aangt%20OR%20author%3AIMbackK%20OR%20author%3Aarthw%20OR%20author%3AJohannesGaessler%20OR%20author%3AORippler%20OR%20author%3Aruixiang63%20OR%20author%3Axctan%20OR%20author%3AmasterFoad%20OR%20author%3Aallozaur%20OR%20author%3AAndreas-Krebbel%20OR%20author%3Ayomaytk%20OR%20author%3Aaendk%20OR%20author%3Awine99%20OR%20author%3Agaugarg-nv%20OR%20author%3Ataronaeo%20OR%20author%3Aforforever73%20OR%20author%3Achaxu01%20OR%20author%3Alhez%20OR%20author%3AAlekseiNikiforovIBM%20OR%20author%3Anetrunnereve%20OR%20author%3Afairydreaming%20OR%20author%3Aynankani%20OR%20author%3Aanujj)%20sort%3Aupdated-desc) / [dev stats](https://github.com/ggml-org/llama.cpp-dev) / [lib llama API](https://github.com/ggml-org/llama.cpp/issues/9289) / [llama-server REST API](https://github.com/ggml-org/llama.cpp/issues/9291)
+## Results
 
-</div>
+Measured on an RTX 3090, generation in tokens/s. HIA runs on one GPU with a q8_0 cache; full attention on one or two GPUs, whichever is faster.
 
-## Description
+| Model, context | Full attention, q8_0 | Full attention, f16 | HIA |
+|---|---|---|---|
+| Qwen2.5-7B-Instruct-1M, 262k | 13.4 | 42.9 | 73.0 |
+| Qwen2.5-7B-Instruct-1M, 512k | 7.2 | 25.4 | 66.0 |
+| Qwen2.5-7B-Instruct-1M, 993k | 3.6 (2 GPUs) | does not fit | 47.0 |
+| Qwen2.5-14B-Instruct-1M, 256k | 7.0 (2 GPUs) | does not fit | 28.7 |
+| Inkling-2-Mini, 262k | 37.1 | 28.2 | 70.1 |
+| Inkling-2-Mini, 1,038k | does not fit (2 GPUs) | does not fit | 50.5 |
+| Nanbeige4.3-3B, 131k | 12.7 (2 GPUs) | 24.9 (2 GPUs) | 46.1 |
+| Qwen4-35B-A3B, 1,038k (2 GPUs) | 57.9 (without HIA) | | 90.2 (memory part only) |
 
-The main goal of `llama.cpp` is to enable LLM (and MLLM) inference with minimal setup and state-of-the-art performance on a wide range of hardware - locally and in the cloud.
+Qwen4 has a sparse attention of its own, so only the memory part of HIA is used: the cells it reads do not change and the output is identical, on two GPUs in both runs. At 256k tokens, retrieval of 120 to 160 hidden codes and the loss on book text stay nearly the same as with full attention. Below the length where HIA gets faster, full attention is used and the output is exactly as without HIA.
 
-The `llama.cpp` project is built on top of the [ggml](https://github.com/ggml-org/ggml) library.
+## HIA in QEngine
 
-## Quick start
+HIA is also built into [QEngine](https://github.com/bpx03/QEngine), a fast engine for RTX 3090-class GPUs, for Inkling-2-Mini: branch [`hia-qengine`](https://github.com/firelzrd/hiattn/tree/hia-qengine) of this repository (switch on with `INK_HIA=1`; see [docs/models/inkling-2-mini.md](https://github.com/firelzrd/hiattn/blob/hia-qengine/docs/models/inkling-2-mini.md) there). There it works with tensor parallelism over two GPUs, speculative decoding and several conversations at once. Measured on two RTX 3090s, one conversation, decode in tokens/s with speculative decoding (two runs each, the paper's table):
 
-A few options to get `llama.cpp` installed on your machine:
+| Context | QEngine | QEngine with HIA | Prompt time |
+|---|---|---|---|
+| 250k | 137.7 / 136.7 | 241.5 / 226.4 | 38-40 s -> 29.5 s |
+| 520k | 105.0 / 105.0 | 295.6 / 287.8 | 123.6 s -> 65.0 s |
+| 1.04M | does not fit | 198.9 (K/V partly in RAM) | |
 
-```bash
-# curl
-curl -LsSf https://llama.app/install.sh | sh
+Hidden codes 40/40 at both lengths with and without HIA. Four conversations of about 125k decode 316 instead of 220 tokens/s in total.
 
-# powershell
-irm https://llama.app/install.ps1 | iex
-```
-
-- Visit https://llama.app and follow the instructions
-- Run with Docker - see our [Docker documentation](docs/docker.md)
-- Download pre-built binaries from the [releases page](https://github.com/ggml-org/llama.cpp/releases)
-- Build from source by cloning this repository - check out [our build guide](docs/build.md)
-
-Once installed:
+## Build
 
 ```sh
-# Download and run a model directly from Hugging Face
-llama cli -hf ggml-org/Qwen3.5-0.8B-GGUF
-
-# Launch OpenAI-compatible API server
-llama serve -hf ggml-org/Qwen3.5-0.8B-GGUF
+cmake -B build -DGGML_CUDA=ON -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j --target llama-server llama-hiattn-eval
 ```
 
-<table align="center">
-    <tr>
-        <td align="center" width=50%>
-            <img width="1310" height="888" alt="VLM session with `llama cli`" src="https://github.com/user-attachments/assets/88726b48-1713-48aa-a525-95a02e78afc4" />
-            <i>VLM session with <b>llama cli</b></i>
-        </td>
-        <td align="center">
-            <img width="1392" height="958" alt="Llama Chat, the built-in chat app, against `llama serve` running Qwen 3.6" src="https://github.com/user-attachments/assets/b402f972-2e32-4def-8771-8d849f08cf2e" />
-            <i>Llama Chat, the built-in chat app, against <b>llama serve</b></i>
-        </td>
-    </tr>
-<table>
+## Use
 
-## Documentation
+HIA is off unless switched on. Settings are environment variables. The ones measured above:
 
-#### Tools
+| Model | Settings |
+|---|---|
+| Qwen2.5-7B-Instruct-1M, Qwen2.5-14B-Instruct-1M | `HIATTN=1 HIATTN_PP=1 HIATTN_REST=2 HIATTN_READ_GROUPS=6144,1216,512,512 HIATTN_ALIKE=6 HIATTN_SUBS=32` |
+| Nanbeige4.3-3B | `HIATTN=1 HIATTN_PP=1 HIATTN_REST=2 HIATTN_READ=256 HIATTN_ALIKE=6 HIATTN_SUBS=32` |
+| Inkling-2-Mini | `HIATTN=1 HIATTN_PP=1 HIATTN_REST=2 HIATTN_READ=1216` |
+| Qwen4 (sparse attention of its own) | `HIATTN_OFFLOAD=1 HIATTN_POOL=1024`, without `HIATTN` |
 
-- [cli](tools/cli/README.md)
-- [completion](tools/completion/README.md)
-- [server](tools/server/README.md)
-- [Text-to-speech (TTS) models](docs/multimodal/tts.md)
-- [GBNF grammars](grammars/README.md)
+For example on Qwen2.5-7B-Instruct-1M:
 
-#### Development
+```sh
+HIATTN=1 HIATTN_PP=1 HIATTN_REST=2 HIATTN_PLANES=1 \
+HIATTN_READ_GROUPS=6144,1216,512,512 HIATTN_ALIKE=6 HIATTN_SUBS=32 \
+  build/bin/llama-server -m Qwen2.5-7B-Instruct-1M-IQ4_NL.gguf -c 262144 -fa on -ctk q8_0 -ctv q8_0 -np 1
+```
 
-- [How to build](docs/build.md)
-- [Running on Docker](docs/docker.md)
-- [Build on Android](docs/android.md)
-- [Multi-GPU usage](docs/multi-gpu.md)
-- [Performance troubleshooting](docs/development/token_generation_performance_tips.md)
-- [GGML tips & tricks](https://github.com/ggml-org/llama.cpp/wiki/GGML-Tips-&-Tricks)
-- [XCFramework](docs/xcframework.md)
-- [Completions](docs/completions.md)
-- [Models](docs/models.md)
-- [Release process](docs/release.md)
+- `-np 1`: in llama.cpp HIA needs one text in the cache. With several server slots it is not used (the QEngine version serves several).
+- `HIATTN_PLANES=1` moves older cells to RAM when VRAM runs short. Without it the whole cache has to fit in VRAM.
+- The settings for other models, all options, the requirements and the limits are in [docs/hiattn.md](docs/hiattn.md).
 
-## Contributing
+## License
 
-- Contributors can open PRs
-- Collaborators will be invited based on contributions
-- Maintainers can push to branches in the `llama.cpp` repo and merge PRs into the `master` branch
-- Any help with managing issues, PRs and projects is very appreciated!
-- Read the [CONTRIBUTING.md](CONTRIBUTING.md) for more information
-
-## Acknowledgements
-
-- [yhirose/cpp-httplib](https://github.com/yhirose/cpp-httplib) - Single-header HTTP server, used by `llama-server` - MIT license
-- [google/wuffs](https://github.com/google/wuffs) - Single-file image format decoder, used by multimodal subsystem - Apache 2.0 or MIT license
-- [nlohmann/json](https://github.com/nlohmann/json) - Single-header JSON library, used by various tools/examples - MIT License
-- [mackron/miniaudio](https://github.com/mackron/miniaudio) - Single-header audio format decoder, used by multimodal subsystem - Public domain
-- [sheredom/subprocess.h](https://github.com/sheredom/subprocess.h) - Single-header process launching solution for C and C++ - Public domain
+MIT, as llama.cpp.

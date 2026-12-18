@@ -1496,7 +1496,14 @@ void llm_graph_input_mem_hybrid_iswa_rel::set_input(const llama_ubatch * ubatch)
         attn_ctx->get_base()->set_input_attn_mask(inp_attn->self_attn_mask, ubatch, cparams.causal_attn);
     }
 
-    if (self_rel_pos->buffer) {
+    if (cell_pos) {
+        if (cell_pos->buffer) {
+            attn_ctx->get_base()->set_input_cell_pos(cell_pos, ubatch);
+
+            std::vector<float> pos(ubatch->pos, ubatch->pos + ubatch->n_tokens);
+            ggml_backend_tensor_set(tok_pos, pos.data(), 0, ggml_nbytes(tok_pos));
+        }
+    } else if (self_rel_pos->buffer) {
         attn_ctx->get_base()->set_input_relative_pos(self_rel_pos, ubatch, extent);
     }
 
@@ -3272,6 +3279,12 @@ ggml_tensor * llm_graph_context::build_attn_mha(
         ggml_flash_attn_ext_set_sinks(cur, sinks);
         GGML_ASSERT(n_kv_max >= 0 && n_kv_max <= INT32_MAX);
         ggml_flash_attn_ext_set_n_kv_max(cur, static_cast<int32_t>(n_kv_max));
+        if (il >= 0 && (uint32_t) il < hparams.n_layer_all && hparams.is_swa(il)) {
+            ggml_flash_attn_ext_set_window(cur, static_cast<int32_t>(hparams.n_swa));
+        } else if (hparams.n_swa > 0 && hparams.is_swa_any()) {
+            // the sliding-window layers carry the near keys: an approximation must not change them here either
+            ggml_flash_attn_ext_set_near(cur, static_cast<int32_t>(hparams.n_swa));
+        }
         ggml_prec_set_acc(cur, GGML_PREC_F32);
 
         if (v_mla) {
@@ -4535,8 +4548,35 @@ llm_graph_input_mem_hybrid_iswa_rel * llm_graph_context::build_inp_mem_hybrid_is
 
     auto inp = std::make_unique<llm_graph_input_mem_hybrid_iswa_rel>(cparams, std::move(inp_attn), std::move(inp_rs), mctx_cur, extent, extent_swa);
 
-    inp->self_rel_pos = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, attn_ctx->get_base()->get_n_kv(), ubatch.n_tokens);
-    ggml_set_input(inp->self_rel_pos);
+    const int64_t n_kv = attn_ctx->get_base()->get_n_kv();
+
+    // LLAMA_REL_POS_GRAPH=0: upload the whole table, to compare
+    static const bool in_graph = !getenv("LLAMA_REL_POS_GRAPH") || atoi(getenv("LLAMA_REL_POS_GRAPH")) != 0;
+
+    // positions are exact in f32 up to 2^24
+    if (in_graph && (cparams.kv_unified || cparams.n_seq_max == 1) && cparams.n_ctx < (1u << 24)) {
+        inp->cell_pos = ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, n_kv);
+        ggml_set_input(inp->cell_pos);
+        ggml_set_name(inp->cell_pos, "attn_inp_cell_pos");
+
+        inp->tok_pos = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 1, ubatch.n_tokens);
+        ggml_set_input(inp->tok_pos);
+        ggml_set_name(inp->tok_pos, "attn_inp_tok_pos");
+
+        // the future cells get 0 instead of the extent: the mask hides them
+        ggml_tensor * dist = ggml_repeat_4d(ctx0, inp->cell_pos, n_kv, ubatch.n_tokens, 1, 1);
+        dist = ggml_add(ctx0, dist, inp->tok_pos);
+        dist = ggml_clamp(ctx0, dist, 0.0f, (float) extent);
+
+        // convert in place: a second table of this size is 0.5 GB at 256k cells
+        // (a view op, not ggml_view_tensor: the allocator does not count the views that are leafs)
+        ggml_tensor * dist_i32 = ggml_view_2d(ctx0, dist, dist->ne[0], dist->ne[1], dist->nb[1], 0);
+        dist_i32->type = GGML_TYPE_I32;
+        inp->self_rel_pos = ggml_cpy(ctx0, dist, dist_i32);
+    } else {
+        inp->self_rel_pos = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, n_kv, ubatch.n_tokens);
+        ggml_set_input(inp->self_rel_pos);
+    }
     ggml_set_name(inp->self_rel_pos, "attn_inp_rel_pos");
 
     inp->self_rel_pos_swa = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, attn_ctx->get_swa()->get_n_kv(), ubatch.n_tokens);
