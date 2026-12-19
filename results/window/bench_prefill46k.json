@@ -1,0 +1,24 @@
+{
+ "label": "window 20261218_191005 46K",
+ "url": "http://127.0.0.1:8021",
+ "rows": [
+  {
+   "workload": "prefill",
+   "conc": 1,
+   "ok": 1,
+   "errors": [],
+   "wall_span_s": 26.32,
+   "gen_tokens": 16,
+   "per_stream_tps_mean": 51.5,
+   "per_stream_tps_min": 51.5,
+   "aggregate_tps": 0.6,
+   "ttft_median_s": 26.01,
+   "prefill_tps_mean": 1774.1,
+   "prompt_tokens_mean": 46148,
+   "draft_accept_pct": 15.0,
+   "tool_calls_seen": 0,
+   "preemptions": 0.0
+  }
+ ],
+ "time": 1797639187.4711728
+}

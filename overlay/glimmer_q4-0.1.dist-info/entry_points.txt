@@ -1,0 +1,2 @@
+[vllm.general_plugins]
+glimmer_q4 = glimmer_q4:register

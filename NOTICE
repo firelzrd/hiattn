@@ -1,0 +1,31 @@
+Muse Glimmer 1.5 30B on vLLM, 2x RTX 3090
+Copyright 2026 Tech2wild
+
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+This repository contains:
+
+1. Original code (Apache-2.0, Copyright 2026 Tech2wild):
+   overlay/glimmer_q4/ (vLLM quantization plugin and Triton kernels),
+   overlay/glimmer_q4-0.1.dist-info/, convert.py, scripts/, bench/, tests/.
+
+2. overlay/muse_glimmer.py: the Muse Glimmer model file from vLLM pull request #75696
+   (https://github.com/vllm-project/vllm/pull/75696, head commit 9a768a0, by Ruan Silva),
+   Apache-2.0, "Copyright contributors to the vLLM project". Its original SPDX header is kept.
+   We added a backport of three BaseProcessingInfo helpers from upstream vLLM (marked
+   "backport" in the file) so it runs on the pinned image.
+
+3. assets/receipt.png and assets/shapes.png: generated test images, no third-party content.
+
+Third-party software and models used but not included:
+
+- vLLM (https://github.com/vllm-project/vllm), Apache-2.0, run from the public image
+  vllm/vllm-openai@sha256:63a160daa7b2c7eac713d2097c6d84d52d4ccf9a935788acdd610a563d39d286.
+  The Muse tool and reasoning parsers come from that image.
+- Muse Glimmer 1.5 30B by Meta (https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4 and
+  https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4-assistant), released under the
+  Apache 2.0 license. No model weights are included in this repository.
+- Triton (https://github.com/triton-lang/triton), MIT, and PyTorch (https://pytorch.org), BSD-style,
+  both from the vLLM image.
+
+Unofficial community recipe. Not affiliated with or endorsed by Meta or the vLLM project.

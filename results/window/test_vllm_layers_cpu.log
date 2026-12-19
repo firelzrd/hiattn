@@ -1,0 +1,42 @@
+Failed to import from vllm._C: ModuleNotFoundError("No module named 'vllm._C'")
+W1218 23:50:39.956000 1 torch/utils/cpp_extension.py:183] No CUDA runtime is found, using CUDA_HOME='/usr/local/cuda'
+[W1218 23:50:42.444259981 ProcessGroupGloo.cpp:527] Warning: Unable to resolve hostname to a (local) address. Using the loopback address as fallback. Manually set the network interface to bind to with GLOO_SOCKET_IFNAME. (function operator())
+plugin registered: True op: True
+target: GlimmerQ4Config(group_size=256, activation=a8, a8_min_m=128, global_amax=True)  assistant: GlimmerQ4Config(group_size=256, activation=a16, a8_min_m=128, global_amax=True)
+OK  L0 qkv rank0: shard (2304, 6656) bit_exact=True kernel_rel=2.8e-07
+OK  L0 output_gate rank0: shard (2048, 6656) bit_exact=True kernel_rel=3.4e-07
+OK  L0 o_proj rank0: shard (6656, 2048) bit_exact=True kernel_rel=2.1e-07
+OK  L0 qkv rank1: shard (2304, 6656) bit_exact=True kernel_rel=3.4e-07
+OK  L0 output_gate rank1: shard (2048, 6656) bit_exact=True kernel_rel=2.8e-07
+OK  L0 o_proj rank1: shard (6656, 2048) bit_exact=True kernel_rel=2.1e-07
+OK  L3 qkv rank0: shard (2304, 6656) bit_exact=True kernel_rel=2.6e-07
+OK  L3 output_gate rank0: shard (2048, 6656) bit_exact=True kernel_rel=2.9e-07
+OK  L3 o_proj rank0: shard (6656, 2048) bit_exact=True kernel_rel=2.1e-07
+OK  L3 qkv rank1: shard (2304, 6656) bit_exact=True kernel_rel=3.5e-07
+OK  L3 output_gate rank1: shard (2048, 6656) bit_exact=True kernel_rel=1.8e-07
+OK  L3 o_proj rank1: shard (6656, 2048) bit_exact=True kernel_rel=1.7e-07
+OK  L51 qkv rank0: shard (2304, 6656) bit_exact=True kernel_rel=4.3e-07
+OK  L51 output_gate rank0: shard (2048, 6656) bit_exact=True kernel_rel=3.5e-07
+OK  L51 o_proj rank0: shard (6656, 2048) bit_exact=True kernel_rel=1.5e-07
+OK  L51 qkv rank1: shard (2304, 6656) bit_exact=True kernel_rel=2.4e-07
+OK  L51 output_gate rank1: shard (2048, 6656) bit_exact=True kernel_rel=1.7e-07
+OK  L51 o_proj rank1: shard (6656, 2048) bit_exact=True kernel_rel=1.1e-07
+OK  L0 gate_up rank0: shard (19968, 6656) bit_exact=True kernel_rel=3.8e-07
+OK  L0 down rank0: shard (6656, 9984) bit_exact=True kernel_rel=3.8e-07
+OK  L0 gate_up rank1: shard (19968, 6656) bit_exact=True kernel_rel=3.1e-07
+OK  L0 down rank1: shard (6656, 9984) bit_exact=True kernel_rel=3.1e-07
+OK  L51 gate_up rank0: shard (19968, 6656) bit_exact=True kernel_rel=2.9e-07
+OK  L51 down rank0: shard (6656, 9984) bit_exact=True kernel_rel=3.4e-07
+OK  L51 gate_up rank1: shard (19968, 6656) bit_exact=True kernel_rel=3.5e-07
+OK  L51 down rank1: shard (6656, 9984) bit_exact=True kernel_rel=1.6e-07
+OK  lm_head rank0 [0:101024]: shard (101024, 6656) bit_exact=True kernel_rel=2.6e-07
+OK  lm_head rank1 [101024:202048]: shard (101024, 6656) bit_exact=True kernel_rel=3.1e-07
+OK  embed rank0: gather of 5 ids bit_exact=True
+OK  embed rank1: gather of 5 ids bit_exact=True
+OK  drafter fc (replicated): shard (6656, 33280) bit_exact=True kernel_rel=6.1e-07
+OK  drafter L2 qkv rank0: shard (3072, 6656) bit_exact=True kernel_rel=3.2e-07
+OK  drafter L2 qkv rank1: shard (3072, 6656) bit_exact=True kernel_rel=2.6e-07
+OK  vision_encoder.transformer.resblocks.0.attn.qkv_proj -> UnquantizedLinearMethod
+OK  model.layers.0.attention_conv.kernel_projection -> UnquantizedLinearMethod
+OK  name mapping: 2272 checkpoint tensors, 0 unexpected []
+ALL_OK 33s

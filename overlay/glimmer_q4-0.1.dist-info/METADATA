@@ -1,0 +1,4 @@
+Metadata-Version: 2.1
+Name: glimmer-q4
+Version: 0.1
+Summary: vLLM plugin: exact fractional_q4 (Muse Glimmer 1.5 INT4) serving

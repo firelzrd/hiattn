@@ -1,0 +1,118 @@
+{
+ "url": "http://localhost:8021",
+ "time": 1797640813.4528854,
+ "rows": [
+  {
+   "case": "reasoning_effort none",
+   "http": 400,
+   "error": "{\"error\":{\"message\":\"Unsupported reasoning_effort: none. Expected one of: low, medium, high, xhigh.\",\"type\":\"BadRequestError\",\"param\":null,\"code\":400}}",
+   "wall_s": 0.38
+  },
+  {
+   "case": "reasoning_effort minimal",
+   "http": 400,
+   "error": "{\"error\":{\"message\":\"Unsupported reasoning_effort: minimal. Expected one of: low, medium, high, xhigh.\",\"type\":\"BadRequestError\",\"param\":null,\"code\":400}}",
+   "wall_s": 0.35
+  },
+  {
+   "case": "reasoning_effort max",
+   "http": 400,
+   "error": "{\"error\":{\"message\":\"Unsupported reasoning_effort: max. Expected one of: low, medium, high, xhigh.\",\"type\":\"BadRequestError\",\"param\":null,\"code\":400}}",
+   "wall_s": 0.35
+  },
+  {
+   "case": "reasoning_effort LOW (uppercase)",
+   "http": 400,
+   "error": "{\"error\":{\"message\":\"1 validation error:\\n  {'type': 'literal_error', 'loc': 'body.reasoning_effort', 'msg': \\\"Input should be 'none', 'minimal', 'low', 'medium', 'high', 'xhigh' or 'max'\\\", 'input': 'LOW', 'ctx': {'expected': \\\"'none', 'minimal', 'low', 'medium', 'high', 'xhigh' or 'max'\\\"}}\",\"type",
+   "wall_s": 0.0
+  },
+  {
+   "case": "reasoning_effort unset",
+   "http": 200,
+   "finish": "stop",
+   "content": "36",
+   "content_is_json": true,
+   "tool_calls": null,
+   "reasoning_tokens": 53,
+   "completion_tokens": 64,
+   "wall_s": 1.21
+  },
+  {
+   "case": "max_tokens 64, effort low",
+   "http": 200,
+   "finish": "stop",
+   "content": "36",
+   "content_is_json": true,
+   "tool_calls": null,
+   "reasoning_tokens": 42,
+   "completion_tokens": 53,
+   "wall_s": 1.15
+  },
+  {
+   "case": "tool_choice none (tool-worthy question)",
+   "http": 200,
+   "finish": "stop",
+   "content": "Checking the current weather in Atlanta for you.",
+   "content_is_json": false,
+   "tool_calls": null,
+   "reasoning_tokens": 4,
+   "completion_tokens": 70,
+   "wall_s": 1.42
+  },
+  {
+   "case": "tool_choice required (chit-chat)",
+   "http": 200,
+   "finish": "stop",
+   "content": "Hi! I'm doing well, thanks for asking. How can I help you today?",
+   "content_is_json": false,
+   "tool_calls": null,
+   "reasoning_tokens": 8,
+   "completion_tokens": 35,
+   "wall_s": 1.14
+  },
+  {
+   "case": "response_format json_schema strict",
+   "http": 200,
+   "finish": "stop",
+   "content": "{\n  \"order_id\": \"A-7731\",\n  \"customer\": \"Jordan Ellis\",\n  \"date\": \"2026-12-02\",\n  \"items\": [\n    {\n      \"product\": \"USB-C cable\",\n      \"quantity\": 2,\n      \"price\": 9.99\n    },\n    {\n      \"product\": \"65W charger\",\n      \"quantity\": 1,\n      \"price\": 34.50\n    }\n  ],\n  \"gift_wrap\": true\n}",
+   "content_is_json": true,
+   "tool_calls": null,
+   "reasoning_tokens": 184,
+   "completion_tokens": 299,
+   "wall_s": 1.83
+  },
+  {
+   "case": "response_format json_schema strict, rep 2",
+   "http": 200,
+   "finish": "stop",
+   "content": "{\n  \"order_id\": \"A-7731\",\n  \"customer\": \"Jordan Ellis\",\n  \"date\": \"2026-12-02\",\n  \"items\": [\n    {\n      \"name\": \"USB-C cable\",\n      \"quantity\": 2,\n      \"unit_price\": 9.99\n    },\n    {\n      \"name\": \"65W charger\",\n      \"quantity\": 1,\n      \"unit_price\": 34.50\n    }\n  ],\n  \"gift_wrap\": true,\n  \"to",
+   "content_is_json": true,
+   "tool_calls": null,
+   "reasoning_tokens": 158,
+   "completion_tokens": 284,
+   "wall_s": 1.84
+  },
+  {
+   "case": "response_format json_object",
+   "http": 200,
+   "finish": "stop",
+   "content": "{\n  \"order_id\": \"A-7731\",\n  \"customer\": \"Jordan Ellis\",\n  \"date\": \"2026-12-02\",\n  \"items\": [\n    {\n      \"product\": \"USB-C cable\",\n      \"quantity\": 2,\n      \"price\": 9.99\n    },\n    {\n      \"product\": \"65W charger\",\n      \"quantity\": 1,\n      \"price\": 34.5\n    }\n  ],\n  \"gift_wrap\": true,\n  \"total\":",
+   "content_is_json": true,
+   "tool_calls": null,
+   "reasoning_tokens": 212,
+   "completion_tokens": 336,
+   "wall_s": 2.07
+  },
+  {
+   "case": "structured_outputs json (vLLM extra)",
+   "http": 200,
+   "finish": "stop",
+   "content": "```json\n{\n  \"order_id\": \"A-7731\",\n  \"customer\": \"Jordan Ellis\",\n  \"date\": \"2026-12-02\",\n  \"items\": [\n    {\n      \"product\": \"USB-C cable\",\n      \"quantity\": 2,\n      \"price\": 9.99\n    },\n    {\n      \"product\": \"65W charger\",\n      \"quantity\": 1,\n      \"price\": 34.5\n    }\n  ],\n  \"gift_wrap\": true,\n  ",
+   "content_is_json": false,
+   "tool_calls": null,
+   "reasoning_tokens": 151,
+   "completion_tokens": 279,
+   "wall_s": 1.99
+  }
+ ]
+}

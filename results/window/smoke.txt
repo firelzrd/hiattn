@@ -1,0 +1,18 @@
+=== /v1/models: [{"id": "muse-glimmer-1.5-30b", "meta": null}]
+
+=== chat, reasoning_effort=low  (1.6s wall, finish=stop)
+  content: 'Paris'
+  usage: {'prompt_tokens': 164, 'total_tokens': 210, 'completion_tokens': 46, 'completion_tokens_details': {'reasoning_tokens': 35}}
+
+=== code prompt, reasoning_effort=low (throughput + draft acceptance)  (2.2s wall, finish=stop)
+  content: '```python\ndef is_palindrome(s):\n    filtered = "".join(c.lower() for c in s if c.isalnum())\n    return filtered == filtered[::-1]\n\n\ndef test_simple_palindrome():\n    assert is_palindrome("racecar") is True\n\n\ndef test_case_insensitive():\n    assert is_palindrome("RaceCar") is True\n\n\ndef test_ignores_non_alphanumeric():\n    assert is_palindrome("A man, a plan, a canal: Panama") is True\n\n\ndef test_non_palindrome():\n    assert is_palindrome("hello") is False\n```'
+  usage: {'prompt_tokens': 180, 'total_tokens': 444, 'completion_tokens': 264, 'completion_tokens_details': {'reasoning_tokens': 136}}
+
+=== image (zebra.jpg)  (1.3s wall, finish=stop)
+  content: 'The animal in this photo is a zebra.'
+  usage: {'prompt_tokens': 361, 'total_tokens': 413, 'completion_tokens': 52, 'completion_tokens_details': {'reasoning_tokens': 33}}
+
+=== tool call (get_weather)  (1.4s wall, finish=tool_calls)
+  content: "I'll check the current weather in Atlanta in Fahrenheit."
+  tool_calls: [{"id": "chatcmpl-tool-8703c8465ab0efba", "type": "function", "function": {"name": "get_weather", "arguments": "{\"city\": \"Atlanta\", \"unit\": \"f\"}"}}]
+  usage: {'prompt_tokens': 697, 'total_tokens': 796, 'completion_tokens': 99, 'completion_tokens_details': {'reasoning_tokens': 18}}

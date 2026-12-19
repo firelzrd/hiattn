@@ -1,0 +1,24 @@
+{
+ "labels": {
+  "vllm": "vLLM + glimmer_q4 (this repo)",
+  "llamacpp": "llama.cpp Q4_K (earlier recipe)"
+ },
+ "metrics": [
+  {
+   "name": "Prompt processing\n46K-token prompt",
+   "vllm": 1774.1,
+   "llamacpp": 1689
+  },
+  {
+   "name": "Code\n1 stream",
+   "vllm": 243.5,
+   "llamacpp": 231
+  },
+  {
+   "name": "Tool call\n1 stream",
+   "vllm": 342.9,
+   "llamacpp": 259
+  }
+ ],
+ "note": "Same prompts, sampling and box, one request at a time, both with the DFlash-2 drafter. Engine comparison only.\nvLLM: results/window/ (bench/vbench.py). llama.cpp: the README of Muse-Glimmer-1.5-30B-2x-RTX3090."
+}
