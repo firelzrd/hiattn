@@ -1,0 +1,66 @@
+{
+ "url": "http://localhost:8021",
+ "time": 1797645825.8283544,
+ "sampling": {
+  "temperature": 1.0,
+  "top_p": 0.95,
+  "top_k": 64
+ },
+ "rows": [
+  {
+   "category": "long_ctx",
+   "name": "200K fresh",
+   "effort": "low",
+   "ok": true,
+   "note": "538885",
+   "ttft_s": 194.195,
+   "wall_s": 227.43,
+   "prompt_tokens": 205842,
+   "completion_tokens": 37,
+   "reasoning_tokens": 25,
+   "throughput_tps": 1.2,
+   "prefill_tps": 1060.0,
+   "draft_accept_pct": 17.3,
+   "cached_prompt_tokens": 0,
+   "other_traffic_gen_tokens": 57,
+   "running_before": 0.0,
+   "finish": "stop",
+   "error": null,
+   "content": "538885",
+   "tool_calls": []
+  },
+  {
+   "category": "long_ctx",
+   "name": "200K follow-up (cached prefix)",
+   "effort": "low",
+   "ok": true,
+   "note": "Cobalt",
+   "ttft_s": 1.155,
+   "wall_s": 2.94,
+   "prompt_tokens": 205842,
+   "completion_tokens": 42,
+   "reasoning_tokens": 30,
+   "throughput_tps": 23.0,
+   "prefill_tps": 178153.4,
+   "draft_accept_pct": 28.2,
+   "cached_prompt_tokens": 205632,
+   "other_traffic_gen_tokens": 345,
+   "running_before": 4.0,
+   "finish": "stop",
+   "error": null,
+   "content": "Cobalt",
+   "tool_calls": []
+  }
+ ],
+ "summary": {
+  "long_ctx": {
+   "n": 2,
+   "pass": 2,
+   "ttft_median_s": 97.67,
+   "throughput_median_tps": 12.1,
+   "reasoning_median": 27.5,
+   "completion_median": 39.5,
+   "draft_accept_median_pct": 22.75
+  }
+ }
+}

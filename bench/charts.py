@@ -3,6 +3,7 @@
 """Render the README charts from results/suite.json and results/sweep.json (matplotlib).
 
   python3 bench/charts.py --results results --out charts
+  python3 bench/charts.py --only tiers      # just charts/tiers.png from results/tiers/
 """
 import argparse
 import json
@@ -16,6 +17,7 @@ import matplotlib.pyplot as plt  # noqa: E402
 P = argparse.ArgumentParser()
 P.add_argument("--results", default="results")
 P.add_argument("--out", default="charts")
+P.add_argument("--only", default="", help="'tiers' = draw only the tier comparison chart")
 A = P.parse_args()
 os.makedirs(A.out, exist_ok=True)
 
@@ -40,6 +42,67 @@ def style(ax, grid_axis="y"):
 
 def fmt(v):
     return f"{v:,.0f}"
+
+
+# ---------------------------------------------------------------- (e) tier comparison (results/tiers/)
+# KV pool sizes are not in the bench JSON: they are the "GPU KV cache size" line vLLM prints at startup.
+TIER_POOL = {"fast": 1683882, "max-context": 3133785, "prefill": 1032204, "original": 745307}
+TIER_ORDER = ("fast", "max-context", "prefill", "original")
+TIER_COLOR = {"fast": BLUE, "max-context": ORANGE, "prefill": "#00b894", "original": "#f2a600"}
+
+
+def tier_chart():
+    tdir = os.path.join(A.results, "tiers")
+
+    def load(tier, kind):
+        # "original" = the first release, measured before the tuning pass (results/*.json)
+        name = {"sweep": "sweep_chat.json", "probe": "ttft_probe.json", "suite": "suite.json"}[kind]
+        if tier == "original":
+            return json.load(open(os.path.join(A.results, name)))
+        return json.load(open(os.path.join(tdir, f"{tier}_{name}")))
+
+    def c16_code(t):
+        return next(r["aggregate_tps"] for r in load(t, "sweep")["rows"] if r["workload"] == "code" and r["conc"] == 16)
+
+    def tools8(t):
+        return next(r["median_s"] for r in load(t, "probe")["rows"] if r["kind"] == "chat_tools" and r["n"] == 8)
+
+    def ttft100k(t):
+        return next(r["ttft_s"] for r in load(t, "suite")["rows"] if r["name"] == "100K fresh")
+
+    panels = [
+        ("KV pool", "million tokens, higher is better", lambda t: TIER_POOL[t] / 1e6, lambda v: f"{v:.2f}M"),
+        ("Code, 16 streams, aggregate", "tokens / s, higher is better", c16_code, fmt),
+        ("Chat + tools, 8 at once: first token", "seconds, lower is better", tools8, lambda v: f"{v:.2f} s"),
+        ("100K-token prompt: first token", "seconds, lower is better", ttft100k, lambda v: f"{v:.1f} s"),
+    ]
+    fig, axes = plt.subplots(2, 2, figsize=(12, 8.6))
+    for ax, (title, ylab, get, lab) in zip(axes.flat, panels):
+        vals = [get(t) for t in TIER_ORDER]
+        x = list(range(len(TIER_ORDER)))
+        bars = ax.bar(x, vals, 0.62, color=[TIER_COLOR[t] for t in TIER_ORDER])
+        top = max(vals)
+        for b, v in zip(bars, vals):
+            ax.text(b.get_x() + b.get_width() / 2, v + top * 0.02, lab(v), ha="center", va="bottom",
+                    fontsize=12, color=INK)
+        ax.set_xticks(x, [t + (" (default)" if t == "fast" else "") for t in TIER_ORDER], fontsize=11.5, color=INK)
+        ax.set_ylim(0, top * 1.2)
+        ax.set_title(title, pad=10)
+        ax.set_ylabel(ylab, fontsize=11.5)
+        style(ax)
+    fig.suptitle("Pick your tier: KV pool vs speed", x=0.02, ha="left", fontsize=19, fontweight="bold")
+    fig.text(0.02, 0.008, "All tiers through /v1/chat/completions. original = first release (bf16 KV, stock vLLM files), "
+             "measured before the tuning pass; the others ran the tuned code.\n" + FOOT, fontsize=9.5,
+             color=INK2, va="bottom")
+    fig.tight_layout(rect=(0, 0.05, 1, 0.96))
+    fig.savefig(os.path.join(A.out, "tiers.png"), dpi=150)
+    plt.close(fig)
+
+
+if A.only == "tiers":
+    tier_chart()
+    print("charts written to", A.out)
+    raise SystemExit(0)
 
 
 # ---------------------------------------------------------------- (a) C1-C16 sweep (engine path)
@@ -211,4 +274,8 @@ if os.path.exists(cmp_path):
     fig.tight_layout(rect=(0, 0.07, 1, 0.95))
     fig.savefig(os.path.join(A.out, "engine_vllm_vs_llamacpp.png"), dpi=150)
     plt.close(fig)
+
+# (e) tier comparison, defined above
+if os.path.isdir(os.path.join(A.results, "tiers")):
+    tier_chart()
 print("charts written to", A.out)

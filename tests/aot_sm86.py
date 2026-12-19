@@ -24,17 +24,22 @@ SMEM_MAX = 101376  # 99 KB opt-in max per block on sm_86
 
 a16_sig = {"a_ptr": "*bf16", "qw_ptr": "*u8", "ws_ptr": "*fp16", "wo_ptr": "*fp16",
            "c_ptr": "*bf16", "M": "i32", "N": "i32", "K": "i32", "stride_am": "i32",
-           "stride_qn": "i32", "stride_sg": "i32", "stride_cm": "i32",
+           "stride_qn": "i32", "stride_sg": "i32", "stride_ck": "i32", "stride_cm": "i32",
            "BM": "constexpr", "BN": "constexpr",
-           "GROUP_M": "constexpr", "TEST_F32": "constexpr"}
-a8_sig = {"a_ptr": "*i8", "sa_ptr": "*fp32", "qw_ptr": "*u8", "ws_ptr": "*fp16",
+           "GROUP_M": "constexpr", "SPLIT_K": "constexpr", "TEST_F32": "constexpr"}
+a8_sig = {"a_ptr": "*i8", "sa_ptr": "*fp32", "asum_ptr": "*i32", "qw_ptr": "*u8", "ws_ptr": "*fp16",
           "wo_ptr": "*fp16", "c_ptr": "*bf16", "M": "i32", "N": "i32", "K": "i32",
-          "stride_am": "i32", "stride_qn": "i32", "stride_sg": "i32", "stride_cm": "i32",
+          "stride_am": "i32", "stride_asum_m": "i32", "stride_qn": "i32", "stride_sg": "i32",
+          "stride_ck": "i32", "stride_cm": "i32",
           "BM": "constexpr", "BN": "constexpr", "GROUP_M": "constexpr",
-          "TEST_F32": "constexpr"}
-aq_sig = {"x_ptr": "*bf16", "q_ptr": "*i8", "s_ptr": "*fp32", "amax_ptr": "*fp32",
-          "K": "i32", "stride_xm": "i32", "stride_qm": "i32",
-          "HAS_AMAX": "constexpr", "BLOCK": "constexpr"}
+          "HAS_ASUM": "constexpr", "SPLIT_K": "constexpr", "TEST_F32": "constexpr"}
+aq_sig = {"x_ptr": "*bf16", "q_ptr": "*i8", "s_ptr": "*fp32", "asum_ptr": "*i32", "amax_ptr": "*fp32",
+          "K": "i32", "stride_xm": "i32", "stride_qm": "i32", "stride_asum_m": "i32",
+          "HAS_AMAX": "constexpr", "WRITE_ASUM": "constexpr", "BLOCK": "constexpr",
+          "NUM_G": "constexpr"}
+# production constexprs: no Split-K (off by default); the A8 GEMM reads the precomputed group sums
+A16_CONSTS = {"GROUP_M": 8, "SPLIT_K": 1, "TEST_F32": False}
+A8_CONSTS = {"GROUP_M": 8, "HAS_ASUM": True, "SPLIT_K": 1, "TEST_F32": False}
 
 
 def ptxas_info(ptx, name):
@@ -80,7 +85,7 @@ seen = set()
 print("kernel  cfg  smem_bytes  regs  spill_bytes")
 # every config the pickers can return, for the real layer N sizes (TP2 shards)
 Ns = [2304, 2048, 6656, 19968, 101024, 33280]
-for M in (1, 16, 17, 32, 33, 64, 65, 4096):
+for M in (1, 16, 17, 32, 33, 64, 65, 128, 129, 4096):
     for N in Ns:
         for kind in ("a16", "a8"):
             cfg = K.pick_a16(M, N) if kind == "a16" else K.pick_a8(M, N)
@@ -89,7 +94,7 @@ for M in (1, 16, 17, 32, 33, 64, 65, 4096):
             seen.add((kind, cfg))
             if kind == "a16":
                 BM, BN, w, st = cfg
-                consts = {"BM": BM, "BN": BN, "GROUP_M": 8, "TEST_F32": False}
+                consts = {"BM": BM, "BN": BN, **A16_CONSTS}
                 smem, ptx, regs, spill = compile_one(K._gemm_a16_kernel, a16_sig, consts, w, st)
                 rn = len(re.findall(r"cvt\.rn\.bf16x2\.f32|cvt\.rn\.bf16\.f32", ptx))
                 rz = len(re.findall(r"cvt\.rz\.bf16", ptx))
@@ -97,7 +102,7 @@ for M in (1, 16, 17, 32, 33, 64, 65, 4096):
                          f" cp.async={len(re.findall('cp.async.c', ptx))} ld.shared.b8={len(re.findall('ld.shared.b8', ptx))}")
             else:
                 BM, BN, w, st = cfg
-                consts = {"BM": BM, "BN": BN, "GROUP_M": 8, "TEST_F32": False}
+                consts = {"BM": BM, "BN": BN, **A8_CONSTS}
                 smem, ptx, regs, spill = compile_one(K._gemm_a8_kernel, a8_sig, consts, w, st)
                 extra = (f" mma_s8={len(re.findall(r'mma.sync.aligned.m16n8k32.row.col(?:.satfinite)?.s32.s8.s8.s32', ptx))}"
                          f" cp.async={len(re.findall('cp.async.c', ptx))} ld.shared.b8={len(re.findall('ld.shared.b8', ptx))}")
@@ -114,19 +119,21 @@ for spec in os.environ.get("EXTRA", "").split(";"):
     if kind == "a16":
         BM, BN, w, st = cfg
         smem, ptx, regs, spill = compile_one(K._gemm_a16_kernel, a16_sig,
-                                             {"BM": BM, "BN": BN, "GROUP_M": 8, "TEST_F32": False}, w, st)
+                                             {"BM": BM, "BN": BN, **A16_CONSTS}, w, st)
     else:
         BM, BN, w, st = cfg
         smem, ptx, regs, spill = compile_one(K._gemm_a8_kernel, a8_sig,
-                                             {"BM": BM, "BN": BN, "GROUP_M": 8, "TEST_F32": False}, w, st)
+                                             {"BM": BM, "BN": BN, **A8_CONSTS}, w, st)
     print(f"EXTRA {kind} {cfg} smem={smem} regs={regs} spill={spill} cp.async={len(re.findall('cp.async.c', ptx))} "
           f"ld.shared.b8={len(re.findall('ld.shared.b8', ptx))} fits={smem <= SMEM_MAX}", flush=True)
 
-for has_amax in (False, True):
+for has_amax, write_asum in itertools.product((False, True), (False, True)):
     smem, ptx, regs, spill = compile_one(K._act_quant_kernel, aq_sig,
-                                         {"HAS_AMAX": has_amax, "BLOCK": 2048}, 8, 1)
+                                         {"HAS_AMAX": has_amax, "WRITE_ASUM": write_asum, "BLOCK": 2048,
+                                          "NUM_G": 2048 // K.GS}, 8, 1)
     divrn = len(re.findall(r"div\.rn\.f32", ptx))
-    print(f"OK  act_quant amax={has_amax} smem={smem} regs={regs} spill={spill} div.rn.f32={divrn}")
+    print(f"OK  act_quant amax={has_amax} asum={write_asum} smem={smem} regs={regs} spill={spill} "
+          f"div.rn.f32={divrn}")
 
 # dump the a16 dequant region for inspection
 print("ALL_COMPILED" if bad == 0 else f"{bad} CONFIGS BAD")

@@ -26,6 +26,17 @@ Two GEMMs:
           y = sa * sum_g s_g * (sum_k a_k q_k + off_g * sum_k a_k)
       which is (q + off) * s on the fractional grid without the final bf16
       rounding of W_ref.
+
+Tuning pass (2026-12-18):
+  1. act_quant_with_sum() writes the int32 per-256-group activation sums
+     asum[M, K/256] once, while quantizing (`_act_quant_kernel` with
+     WRITE_ASUM), so `_gemm_a8_kernel` no longer recomputes them for every
+     N tile. The sums are exact integers either way.
+  2. `_gemm_a8_kernel` streams one 128-wide chunk at a time (fewer live
+     registers).
+  3. Optional deterministic Split-K (fp32 partials + one reduce kernel).
+     Off by default: it slowed small batches. GLIMMER_Q4_SPLIT_K=n turns it on.
+  4. Retuned tile picks for M = 17..128 (the old picks had a step at M=40..64).
 """
 
 import os
@@ -74,6 +85,34 @@ def _i32_to_f32_exact(v):
     return (v + 0x4B400000).to(tl.float32, bitcast=True) - 12582912.0
 
 
+@triton.jit
+def _splitk_reduce_kernel(
+    partial_ptr, sa_ptr, out_ptr,
+    M, N,
+    stride_pk, stride_pm, stride_om,
+    SPLIT_K: tl.constexpr,
+    HAS_SA: tl.constexpr,
+    TEST_F32: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    pid_n = tl.program_id(0)
+    m = tl.program_id(1)
+    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    mask_n = offs_n < N
+    base = partial_ptr + m * stride_pm + offs_n
+    acc = tl.zeros((BLOCK_N,), dtype=tl.float32)
+    for k in range(0, SPLIT_K):
+        acc += tl.load(base + k * stride_pk, mask=mask_n, other=0.0)
+    if HAS_SA:
+        sa = tl.load(sa_ptr + m).to(tl.float32)
+        acc = acc * sa
+    if TEST_F32:
+        c_out = acc
+    else:
+        c_out = acc.to(tl.bfloat16)
+    tl.store(out_ptr + m * stride_om + offs_n, c_out, mask=mask_n)
+
+
 # --------------------------------------------------------------------------
 # W4A16 exact GEMM
 # --------------------------------------------------------------------------
@@ -83,11 +122,14 @@ def _i32_to_f32_exact(v):
 def _gemm_a16_kernel(
     a_ptr, qw_ptr, ws_ptr, wo_ptr, c_ptr,
     M, N, K,
-    stride_am, stride_qn, stride_sg, stride_cm,
+    stride_am, stride_qn, stride_sg, stride_ck, stride_cm,
     BM: tl.constexpr, BN: tl.constexpr,
-    GROUP_M: tl.constexpr, TEST_F32: tl.constexpr = False,
+    GROUP_M: tl.constexpr,
+    SPLIT_K: tl.constexpr = 1,
+    TEST_F32: tl.constexpr = False,
 ):
     pid = tl.program_id(0)
+    pid_k = tl.program_id(1)
     num_pid_m = tl.cdiv(M, BM)
     num_pid_n = tl.cdiv(N, BN)
     num_pid_in_group = GROUP_M * num_pid_n
@@ -103,14 +145,22 @@ def _gemm_a16_kernel(
     mask_n = offs_n < N
     offs_j = tl.arange(0, 64)
 
-    a_lo_ptrs = a_ptr + offs_m[:, None] * stride_am + offs_j[None, :]
-    q_ptrs = qw_ptr + offs_n[:, None] * stride_qn + offs_j[None, :]
+    n_chunks = K // 128
+    # Split on 256-group boundaries (pairs of chunks) so scales align cleanly.
+    n_groups = K // 256
+    g_per_split = tl.cdiv(n_groups, SPLIT_K)
+    g_start = pid_k * g_per_split
+    g_end = tl.minimum(g_start + g_per_split, n_groups)
+    c_start = g_start * 2
+    c_end = g_end * 2
+
+    a_lo_ptrs = a_ptr + offs_m[:, None] * stride_am + (c_start * 128 + offs_j)[None, :]
+    q_ptrs = qw_ptr + offs_n[:, None] * stride_qn + (c_start * 64 + offs_j)[None, :]
     s_ptrs = ws_ptr + offs_n
     o_ptrs = wo_ptr + offs_n
 
     acc = tl.zeros((BM, BN), dtype=tl.float32)
-    n_chunks = K // 128
-    for c in range(0, n_chunks):
+    for c in range(c_start, c_end):
         g = c // 2
         s = tl.load(s_ptrs + g * stride_sg, mask=mask_n, other=0.0).to(tl.float32)
         o = tl.load(o_ptrs + g * stride_sg, mask=mask_n, other=0.0).to(tl.float32)
@@ -130,12 +180,19 @@ def _gemm_a16_kernel(
         a_lo_ptrs += 128
         q_ptrs += 64
 
-    if TEST_F32:
-        c_out = acc
+    if SPLIT_K > 1:
+        tl.store(
+            c_ptr + pid_k * stride_ck + offs_m[:, None] * stride_cm + offs_n[None, :],
+            acc,
+            mask=mask_m[:, None] & mask_n[None, :],
+        )
     else:
-        c_out = acc.to(tl.bfloat16)
-    tl.store(c_ptr + offs_m[:, None] * stride_cm + offs_n[None, :], c_out,
-             mask=mask_m[:, None] & mask_n[None, :])
+        c_out = acc if TEST_F32 else acc.to(tl.bfloat16)
+        tl.store(
+            c_ptr + offs_m[:, None] * stride_cm + offs_n[None, :],
+            c_out,
+            mask=mask_m[:, None] & mask_n[None, :],
+        )
 
 
 # --------------------------------------------------------------------------
@@ -145,13 +202,17 @@ def _gemm_a16_kernel(
 
 @triton.jit
 def _gemm_a8_kernel(
-    a_ptr, sa_ptr, qw_ptr, ws_ptr, wo_ptr, c_ptr,
+    a_ptr, sa_ptr, asum_ptr, qw_ptr, ws_ptr, wo_ptr, c_ptr,
     M, N, K,
-    stride_am, stride_qn, stride_sg, stride_cm,
+    stride_am, stride_asum_m, stride_qn, stride_sg, stride_ck, stride_cm,
     BM: tl.constexpr, BN: tl.constexpr,
-    GROUP_M: tl.constexpr, TEST_F32: tl.constexpr = False,
+    GROUP_M: tl.constexpr,
+    HAS_ASUM: tl.constexpr = False,
+    SPLIT_K: tl.constexpr = 1,
+    TEST_F32: tl.constexpr = False,
 ):
     pid = tl.program_id(0)
+    pid_k = tl.program_id(1)
     num_pid_m = tl.cdiv(M, BM)
     num_pid_n = tl.cdiv(N, BN)
     num_pid_in_group = GROUP_M * num_pid_n
@@ -167,29 +228,47 @@ def _gemm_a8_kernel(
     mask_n = offs_n < N
     offs_j = tl.arange(0, 64)
 
-    a_ptrs = a_ptr + offs_m[:, None] * stride_am + offs_j[None, :]
-    q_ptrs = qw_ptr + offs_n[:, None] * stride_qn + offs_j[None, :]
-    s_ptrs = ws_ptr + offs_n
-    o_ptrs = wo_ptr + offs_n
+    n_groups = K // 256
+    g_per_split = tl.cdiv(n_groups, SPLIT_K)
+    g_start = pid_k * g_per_split
+    g_end = tl.minimum(g_start + g_per_split, n_groups)
+
+    a_ptrs = a_ptr + offs_m[:, None] * stride_am + (g_start * 256 + offs_j)[None, :]
+    q_ptrs = qw_ptr + offs_n[:, None] * stride_qn + (g_start * 128 + offs_j)[None, :]
+    s_ptrs = ws_ptr + g_start * stride_sg + offs_n
+    o_ptrs = wo_ptr + g_start * stride_sg + offs_n
+    if HAS_ASUM:
+        asum_ptrs = asum_ptr + offs_m * stride_asum_m + g_start
 
     acc = tl.zeros((BM, BN), dtype=tl.float32)
-    n_groups = K // 256
-    for g in range(0, n_groups):
+    for g in range(g_start, g_end):
         s = tl.load(s_ptrs, mask=mask_n, other=0.0).to(tl.float32)
         o = tl.load(o_ptrs, mask=mask_n, other=0.0).to(tl.float32)
-        # chunk 0 of the group: k = 0..127, chunk 1: k = 128..255
+
+        # Stream chunk 0 (k=0..127), then chunk 1 (k=128..255) to halve live regs.
         p0 = tl.load(q_ptrs, mask=mask_n[:, None], other=0)
-        p1 = tl.load(q_ptrs + 64, mask=mask_n[:, None], other=0)
         a0 = tl.load(a_ptrs, mask=mask_m[:, None], other=0)
-        a1 = tl.load(a_ptrs + 64, mask=mask_m[:, None], other=0)
-        a2 = tl.load(a_ptrs + 128, mask=mask_m[:, None], other=0)
-        a3 = tl.load(a_ptrs + 192, mask=mask_m[:, None], other=0)
         d = tl.dot(a0, tl.trans((p0 & 0xF).to(tl.int8)), out_dtype=tl.int32)
+        if not HAS_ASUM:
+            asum = tl.sum(a0.to(tl.int32), axis=1)
+        a1 = tl.load(a_ptrs + 64, mask=mask_m[:, None], other=0)
         d = tl.dot(a1, tl.trans((p0 >> 4).to(tl.int8)), d, out_dtype=tl.int32)
+        if not HAS_ASUM:
+            asum += tl.sum(a1.to(tl.int32), axis=1)
+
+        p1 = tl.load(q_ptrs + 64, mask=mask_n[:, None], other=0)
+        a2 = tl.load(a_ptrs + 128, mask=mask_m[:, None], other=0)
         d = tl.dot(a2, tl.trans((p1 & 0xF).to(tl.int8)), d, out_dtype=tl.int32)
+        if not HAS_ASUM:
+            asum += tl.sum(a2.to(tl.int32), axis=1)
+        a3 = tl.load(a_ptrs + 192, mask=mask_m[:, None], other=0)
         d = tl.dot(a3, tl.trans((p1 >> 4).to(tl.int8)), d, out_dtype=tl.int32)
-        asum = (tl.sum(a0.to(tl.int32), axis=1) + tl.sum(a1.to(tl.int32), axis=1)
-                + tl.sum(a2.to(tl.int32), axis=1) + tl.sum(a3.to(tl.int32), axis=1))
+        if HAS_ASUM:
+            asum = tl.load(asum_ptrs, mask=mask_m, other=0)
+            asum_ptrs += 1
+        else:
+            asum += tl.sum(a3.to(tl.int32), axis=1)
+
         df = _i32_to_f32_exact(d)
         af = _i32_to_f32_exact(asum)
         acc += (df + af[:, None] * o[None, :]) * s[None, :]
@@ -198,14 +277,21 @@ def _gemm_a8_kernel(
         s_ptrs += stride_sg
         o_ptrs += stride_sg
 
-    sa = tl.load(sa_ptr + offs_m, mask=mask_m, other=0.0)
-    acc = acc * sa[:, None]
-    if TEST_F32:
-        c_out = acc
+    if SPLIT_K > 1:
+        tl.store(
+            c_ptr + pid_k * stride_ck + offs_m[:, None] * stride_cm + offs_n[None, :],
+            acc,
+            mask=mask_m[:, None] & mask_n[None, :],
+        )
     else:
-        c_out = acc.to(tl.bfloat16)
-    tl.store(c_ptr + offs_m[:, None] * stride_cm + offs_n[None, :], c_out,
-             mask=mask_m[:, None] & mask_n[None, :])
+        sa = tl.load(sa_ptr + offs_m, mask=mask_m, other=0.0)
+        acc = acc * sa[:, None]
+        c_out = acc if TEST_F32 else acc.to(tl.bfloat16)
+        tl.store(
+            c_ptr + offs_m[:, None] * stride_cm + offs_n[None, :],
+            c_out,
+            mask=mask_m[:, None] & mask_n[None, :],
+        )
 
 
 # --------------------------------------------------------------------------
@@ -216,8 +302,12 @@ def _gemm_a8_kernel(
 
 @triton.jit
 def _act_quant_kernel(
-    x_ptr, q_ptr, s_ptr, amax_ptr, K, stride_xm, stride_qm,
-    HAS_AMAX: tl.constexpr, BLOCK: tl.constexpr,
+    x_ptr, q_ptr, s_ptr, asum_ptr, amax_ptr,
+    K, stride_xm, stride_qm, stride_asum_m,
+    HAS_AMAX: tl.constexpr,
+    WRITE_ASUM: tl.constexpr,
+    BLOCK: tl.constexpr,
+    NUM_G: tl.constexpr,
 ):
     m = tl.program_id(0)
     offs = tl.arange(0, BLOCK)
@@ -233,6 +323,8 @@ def _act_quant_kernel(
     sc = tl.maximum(sc, 5.960464477539063e-08)
     sc = sc.to(tl.float16, fp_downcast_rounding="rtne").to(tl.float32)
     tl.store(s_ptr + m, sc)
+    n_groups = K // 256
+    offs_g = tl.arange(0, NUM_G)
     for k0 in range(0, K, BLOCK):
         msk = (k0 + offs) < K
         x = tl.load(x_ptr + m * stride_xm + k0 + offs, mask=msk, other=0.0).to(tl.float32)
@@ -242,7 +334,13 @@ def _act_quant_kernel(
         # identical in the interpreter and on the GPU)
         v = tl.minimum(tl.maximum(v, -127.0), 127.0)
         v = (v + 12582912.0) - 12582912.0
-        tl.store(q_ptr + m * stride_qm + k0 + offs, v.to(tl.int8), mask=msk)
+        qi = v.to(tl.int8)
+        tl.store(q_ptr + m * stride_qm + k0 + offs, qi, mask=msk)
+        if WRITE_ASUM:
+            q_g = tl.reshape(qi.to(tl.int32), (NUM_G, 256))
+            asum_g = tl.sum(q_g, axis=1)
+            g_idx = (k0 // 256) + offs_g
+            tl.store(asum_ptr + m * stride_asum_m + g_idx, asum_g, mask=g_idx < n_groups)
 
 
 # --------------------------------------------------------------------------
@@ -307,26 +405,42 @@ def _env_cfg(name):
     return tuple(int(x) for x in v.split(","))
 
 
-def pick_a16(M, N):
-    c = _env_cfg("GLIMMER_Q4_A16_CFG_LARGE" if M > 64 else "GLIMMER_Q4_A16_CFG_SMALL")
+def _pick_split_k(M, N, K, BM, BN):
+    # Split-K adds a scratch alloc + reduce launch that hurt M<=16 latency on 3090.
+    env = os.environ.get("GLIMMER_Q4_SPLIT_K")
+    if env is not None:
+        return max(1, int(env))
+    return 1
+
+
+def pick_a16(M, N, K=256):
+    c = _env_cfg("GLIMMER_Q4_A16_CFG_LARGE" if M > 128 else "GLIMMER_Q4_A16_CFG_SMALL")
     if c:
         return c  # BM, BN, warps, stages
     if M <= 16:
         return (16, 64 if N >= 8192 else 32, 4, 4)
+    if M <= 32:
+        return (16, 64 if N >= 8192 else 32, 4, 4)
     if M <= 64:
-        return (32 if M <= 32 else 64, 64, 4, 3)
+        return (32, 64, 4, 3)
+    if M <= 128:
+        return (64, 64, 4, 3)
     return (128, 64, 4, 3)
 
 
-def pick_a8(M, N):
-    c = _env_cfg("GLIMMER_Q4_A8_CFG_LARGE" if M > 64 else "GLIMMER_Q4_A8_CFG_SMALL")
+def pick_a8(M, N, K=256):
+    c = _env_cfg("GLIMMER_Q4_A8_CFG_LARGE" if M > 128 else "GLIMMER_Q4_A8_CFG_SMALL")
     if c:
         return c  # BM, BN, warps, stages
     if M <= 16:
         return (16, 64 if N >= 8192 else 32, 4, 3)
+    if M <= 32:
+        return (16, 64 if N >= 8192 else 32, 4, 3)
     if M <= 64:
-        return (32, 64, 4, 2) if M <= 32 else (64, 64, 4, 4)
-    return (128, 64, 8, 2)
+        return (32, 64, 4, 3)
+    if M <= 128:
+        return (64, 64, 4, 3)
+    return (128, 64, 4, 3)
 
 
 def gemm_a16(x: torch.Tensor, qw: torch.Tensor, ws: torch.Tensor,
@@ -341,14 +455,31 @@ def gemm_a16(x: torch.Tensor, qw: torch.Tensor, ws: torch.Tensor,
                           device=x.device)
     if M == 0:
         return out
-    BM, BN, warps, stages = pick_a16(M, N)
-    grid = (triton.cdiv(M, BM) * triton.cdiv(N, BN),)
-    _gemm_a16_kernel[grid](
-        x, qw, ws, wo, out, M, N, K,
-        x.stride(0), qw.stride(0), ws.stride(0), out.stride(0),
-        BM=BM, BN=BN, GROUP_M=8, TEST_F32=_test_f32,
-        num_warps=warps, num_stages=stages,
-    )
+    BM, BN, warps, stages = pick_a16(M, N, K)
+    split_k = 1 if _test_f32 else _pick_split_k(M, N, K, BM, BN)
+    grid = (triton.cdiv(M, BM) * triton.cdiv(N, BN), split_k)
+    if split_k > 1:
+        partial = torch.empty((split_k, M, N), dtype=torch.float32, device=x.device)
+        _gemm_a16_kernel[grid](
+            x, qw, ws, wo, partial, M, N, K,
+            x.stride(0), qw.stride(0), ws.stride(0), partial.stride(0), partial.stride(1),
+            BM=BM, BN=BN, GROUP_M=8, SPLIT_K=split_k, TEST_F32=_test_f32,
+            num_warps=warps, num_stages=stages,
+        )
+        block_n = 256 if N >= 256 else triton.next_power_of_2(N)
+        _splitk_reduce_kernel[(triton.cdiv(N, block_n), M)](
+            partial, partial, out, M, N,
+            partial.stride(0), partial.stride(1), out.stride(0),
+            SPLIT_K=split_k, HAS_SA=False, TEST_F32=_test_f32,
+            BLOCK_N=block_n, num_warps=4,
+        )
+    else:
+        _gemm_a16_kernel[grid](
+            x, qw, ws, wo, out, M, N, K,
+            x.stride(0), qw.stride(0), ws.stride(0), 0, out.stride(0),
+            BM=BM, BN=BN, GROUP_M=8, SPLIT_K=1, TEST_F32=_test_f32,
+            num_warps=warps, num_stages=stages,
+        )
     return out
 
 
@@ -360,15 +491,36 @@ def act_quant(x: torch.Tensor, amax: torch.Tensor | None = None):
         return q, s
     BLOCK = 2048 if K >= 2048 else triton.next_power_of_2(K)
     _act_quant_kernel[(M,)](
-        x, q, s, amax if amax is not None else s, K, x.stride(0), q.stride(0),
-        HAS_AMAX=amax is not None, BLOCK=BLOCK, num_warps=8,
+        x, q, s, s, amax if amax is not None else s,
+        K, x.stride(0), q.stride(0), 0,
+        HAS_AMAX=amax is not None, WRITE_ASUM=False,
+        BLOCK=BLOCK, NUM_G=BLOCK // GS, num_warps=8,
     )
     return q, s
 
 
+def act_quant_with_sum(x: torch.Tensor, amax: torch.Tensor | None = None):
+    M, K = x.shape
+    assert K % GS == 0
+    q = torch.empty((M, K), dtype=torch.int8, device=x.device)
+    s = torch.empty((M,), dtype=torch.float32, device=x.device)
+    asum = torch.empty((M, K // GS), dtype=torch.int32, device=x.device)
+    if M == 0:
+        return q, s, asum
+    BLOCK = 2048 if K >= 2048 else triton.next_power_of_2(K)
+    _act_quant_kernel[(M,)](
+        x, q, s, asum, amax if amax is not None else s,
+        K, x.stride(0), q.stride(0), asum.stride(0),
+        HAS_AMAX=amax is not None, WRITE_ASUM=True,
+        BLOCK=BLOCK, NUM_G=BLOCK // GS, num_warps=8,
+    )
+    return q, s, asum
+
+
 def gemm_a8(xq: torch.Tensor, sa: torch.Tensor, qw: torch.Tensor,
             ws: torch.Tensor, wo: torch.Tensor,
-            out: torch.Tensor | None = None, _test_f32: bool = False) -> torch.Tensor:
+            out: torch.Tensor | None = None, _test_f32: bool = False,
+            asum: torch.Tensor | None = None) -> torch.Tensor:
     M, K = xq.shape
     N, Kh = qw.shape
     assert K == 2 * Kh and K % GS == 0 and xq.dtype == torch.int8
@@ -377,14 +529,36 @@ def gemm_a8(xq: torch.Tensor, sa: torch.Tensor, qw: torch.Tensor,
                           device=xq.device)
     if M == 0:
         return out
-    BM, BN, warps, stages = pick_a8(M, N)
-    grid = (triton.cdiv(M, BM) * triton.cdiv(N, BN),)
-    _gemm_a8_kernel[grid](
-        xq, sa, qw, ws, wo, out, M, N, K,
-        xq.stride(0), qw.stride(0), ws.stride(0), out.stride(0),
-        BM=BM, BN=BN, GROUP_M=8, TEST_F32=_test_f32,
-        num_warps=warps, num_stages=stages,
-    )
+    BM, BN, warps, stages = pick_a8(M, N, K)
+    split_k = 1 if _test_f32 else _pick_split_k(M, N, K, BM, BN)
+    has_asum = asum is not None
+    asum_arg = asum if has_asum else sa
+    asum_stride = asum.stride(0) if has_asum else 0
+    grid = (triton.cdiv(M, BM) * triton.cdiv(N, BN), split_k)
+    if split_k > 1:
+        partial = torch.empty((split_k, M, N), dtype=torch.float32, device=xq.device)
+        _gemm_a8_kernel[grid](
+            xq, sa, asum_arg, qw, ws, wo, partial, M, N, K,
+            xq.stride(0), asum_stride, qw.stride(0), ws.stride(0),
+            partial.stride(0), partial.stride(1),
+            BM=BM, BN=BN, GROUP_M=8, HAS_ASUM=has_asum, SPLIT_K=split_k,
+            TEST_F32=_test_f32, num_warps=warps, num_stages=stages,
+        )
+        block_n = 256 if N >= 256 else triton.next_power_of_2(N)
+        _splitk_reduce_kernel[(triton.cdiv(N, block_n), M)](
+            partial, sa, out, M, N,
+            partial.stride(0), partial.stride(1), out.stride(0),
+            SPLIT_K=split_k, HAS_SA=True, TEST_F32=_test_f32,
+            BLOCK_N=block_n, num_warps=4,
+        )
+    else:
+        _gemm_a8_kernel[grid](
+            xq, sa, asum_arg, qw, ws, wo, out, M, N, K,
+            xq.stride(0), asum_stride, qw.stride(0), ws.stride(0),
+            0, out.stride(0),
+            BM=BM, BN=BN, GROUP_M=8, HAS_ASUM=has_asum, SPLIT_K=1,
+            TEST_F32=_test_f32, num_warps=warps, num_stages=stages,
+        )
     return out
 
 

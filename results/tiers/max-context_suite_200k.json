@@ -1,0 +1,66 @@
+{
+ "url": "http://localhost:8021",
+ "time": 1797646784.6078434,
+ "sampling": {
+  "temperature": 1.0,
+  "top_p": 0.95,
+  "top_k": 64
+ },
+ "rows": [
+  {
+   "category": "long_ctx",
+   "name": "200K fresh",
+   "effort": "low",
+   "ok": true,
+   "note": "659670",
+   "ttft_s": 196.663,
+   "wall_s": 202.03,
+   "prompt_tokens": 206065,
+   "completion_tokens": 42,
+   "reasoning_tokens": 30,
+   "throughput_tps": 7.6,
+   "prefill_tps": 1047.8,
+   "draft_accept_pct": 16.4,
+   "cached_prompt_tokens": 0,
+   "other_traffic_gen_tokens": 43,
+   "running_before": 0.0,
+   "finish": "stop",
+   "error": null,
+   "content": "659670",
+   "tool_calls": []
+  },
+  {
+   "category": "long_ctx",
+   "name": "200K follow-up (cached prefix)",
+   "effort": "low",
+   "ok": true,
+   "note": "Juniper",
+   "ttft_s": 1.559,
+   "wall_s": 3.66,
+   "prompt_tokens": 206065,
+   "completion_tokens": 62,
+   "reasoning_tokens": 49,
+   "throughput_tps": 29.0,
+   "prefill_tps": 132161.9,
+   "draft_accept_pct": 42.6,
+   "cached_prompt_tokens": 205440,
+   "other_traffic_gen_tokens": 227,
+   "running_before": 1.0,
+   "finish": "stop",
+   "error": null,
+   "content": "Juniper",
+   "tool_calls": []
+  }
+ ],
+ "summary": {
+  "long_ctx": {
+   "n": 2,
+   "pass": 2,
+   "ttft_median_s": 99.11,
+   "throughput_median_tps": 18.3,
+   "reasoning_median": 39.5,
+   "completion_median": 52.0,
+   "draft_accept_median_pct": 29.5
+  }
+ }
+}

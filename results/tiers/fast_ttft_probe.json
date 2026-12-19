@@ -1,0 +1,81 @@
+{
+ "url": "http://localhost:8021",
+ "time": 1797645393.7382247,
+ "rows": [
+  {
+   "kind": "completions_ids",
+   "n": 1,
+   "first_chunk_s": [
+    0.118
+   ],
+   "median_s": 0.118,
+   "spread_s": 0.0
+  },
+  {
+   "kind": "chat",
+   "n": 1,
+   "first_chunk_s": [
+    0.092
+   ],
+   "median_s": 0.092,
+   "spread_s": 0.0
+  },
+  {
+   "kind": "chat_tools",
+   "n": 1,
+   "first_chunk_s": [
+    0.257
+   ],
+   "median_s": 0.257,
+   "spread_s": 0.0
+  },
+  {
+   "kind": "completions_ids",
+   "n": 8,
+   "first_chunk_s": [
+    0.092,
+    0.498,
+    0.499,
+    0.499,
+    0.5,
+    0.5,
+    0.5,
+    0.5
+   ],
+   "median_s": 0.499,
+   "spread_s": 0.408
+  },
+  {
+   "kind": "chat",
+   "n": 8,
+   "first_chunk_s": [
+    0.101,
+    0.508,
+    0.508,
+    0.508,
+    0.509,
+    0.509,
+    0.509,
+    0.509
+   ],
+   "median_s": 0.509,
+   "spread_s": 0.409
+  },
+  {
+   "kind": "chat_tools",
+   "n": 8,
+   "first_chunk_s": [
+    0.113,
+    0.663,
+    0.663,
+    0.663,
+    0.664,
+    0.664,
+    0.664,
+    0.664
+   ],
+   "median_s": 0.663,
+   "spread_s": 0.551
+  }
+ ]
+}

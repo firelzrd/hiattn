@@ -1,0 +1,20 @@
+--- a/vllm/v1/worker/gpu/sample/prompt_logprob.py
++++ b/vllm/v1/worker/gpu/sample/prompt_logprob.py
+@@ -1,5 +1,8 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++# Modified copy of vllm/v1/worker/gpu/sample/prompt_logprob.py from the pinned
++# vLLM image (see README). Change: CHUNK_SIZE 1024 -> 128 rows, a smaller
++# prompt-logprob workspace with Muse's 202,048-token vocab. Diff: patches/.
+ from collections.abc import Callable
+ from dataclasses import dataclass
+ 
+@@ -17,7 +20,7 @@
+     compute_topk_scores,
+ )
+ 
+-CHUNK_SIZE = 1024
++CHUNK_SIZE = 128
+ # Cap rows x k per torch.topk call, whose workspace grows with both (~5.5 GiB
+ # for 1024 rows at a 152k vocab). Only splits chunks when k is very large.
+ TOPK_MAX_ELEMENTS = 64 << 20

@@ -1,0 +1,35 @@
+--- a/vllm/v1/core/kv_cache_planning.py
++++ b/vllm/v1/core/kv_cache_planning.py
+@@ -1,5 +1,13 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++# Modified copy of vllm/v1/core/kv_cache_planning.py from the pinned vLLM image
++# (see README). Change in unify_kv_cache_spec_page_size(): when an attention
++# layer's page does not evenly divide the largest page (int8/int4
++# per-token-head pages also hold per-token scales), grow its block size by the
++# whole-number ratio (capped at the sliding window) before padding the page,
++# instead of padding a 64-token page up to the largest page. With
++# int8_per_token_head KV this takes the Muse Glimmer 1.5 pool from 272,443 to
++# 1,683,882 tokens. Diff: patches/.
+ """KV cache planning: grouping, sizing, and memory-fit logic."""
+ 
+ import math
+@@ -265,7 +273,17 @@
+             elif isinstance(layer_spec, AttentionSpec) and not isinstance(
+                 layer_spec, MLAAttentionSpec
+             ):
+-                new_spec = replace(layer_spec, page_size_padded=max_page_size)
++                unpadded = layer_spec.unpadded_page_size_bytes
++                ratio = max_page_size // unpadded if unpadded > 0 else 1
++                sw = getattr(layer_spec, "sliding_window", None)
++                if sw is not None and sw > 0:
++                    ratio = min(ratio, max(1, sw // layer_spec.block_size))
++                new_block_size = layer_spec.block_size * max(1, ratio)
++                new_spec = replace(
++                    layer_spec,
++                    block_size=new_block_size,
++                    page_size_padded=max_page_size,
++                )
+             else:
+                 raise NotImplementedError(
+                     f"Layer {layer_name}: page size is not divisible by the "

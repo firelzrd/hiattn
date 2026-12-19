@@ -72,8 +72,8 @@ def _glimmer_q4_linear(x: torch.Tensor, qw: torch.Tensor, ws: torch.Tensor,
                        wo: torch.Tensor, amax: torch.Tensor | None, mode: int,
                        a8_min_m: int) -> torch.Tensor:
     if mode == MODE_A8 or (mode == MODE_AUTO and x.shape[0] >= a8_min_m):
-        xq, sa = kernels.act_quant(x, amax)
-        return kernels.gemm_a8(xq, sa, qw, ws, wo)
+        xq, sa, asum = kernels.act_quant_with_sum(x, amax)
+        return kernels.gemm_a8(xq, sa, qw, ws, wo, asum=asum)
     return kernels.gemm_a16(x, qw, ws, wo)
 
 

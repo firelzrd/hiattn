@@ -1,0 +1,67 @@
+model.language_model.layers.0.self_attn.q_proj a16 mismatches 0 act_quant_exact True a8 max rel 3.89e-03
+model.language_model.layers.51.mlp.down_proj a16 mismatches 0 act_quant_exact True a8 max rel 3.89e-03
+lm_head a16 mismatches 0 act_quant_exact True a8 max rel 3.89e-03
+model.language_model.layers.3.self_attn.o_proj a16 mismatches 0 act_quant_exact True a8 max rel 3.89e-03
+{'layer': 'qkv', 'M': 1, 'a16_us': 64.9, 'a8_us': 94.2, 'cublas_bf16_us': 43.2, 'a16_tflops': 0.5, 'a8_tops': 0.3, 'w_gbps_a16': 118.2}
+{'layer': 'qkv', 'M': 7, 'a16_us': 93.8, 'a8_us': 94.6, 'cublas_bf16_us': 46.9, 'a16_tflops': 2.3, 'a8_tops': 2.3, 'w_gbps_a16': 81.7}
+{'layer': 'qkv', 'M': 16, 'a16_us': 60.7, 'a8_us': 93.4, 'cublas_bf16_us': 46.8, 'a16_tflops': 8.1, 'a8_tops': 5.3, 'w_gbps_a16': 126.4}
+{'layer': 'qkv', 'M': 24, 'a16_us': 62.6, 'a8_us': 96.2, 'cublas_bf16_us': 45.7, 'a16_tflops': 11.8, 'a8_tops': 7.7, 'w_gbps_a16': 122.6}
+{'layer': 'qkv', 'M': 32, 'a16_us': 67.0, 'a8_us': 98.1, 'cublas_bf16_us': 46.3, 'a16_tflops': 14.7, 'a8_tops': 10.0, 'w_gbps_a16': 114.5}
+{'layer': 'qkv', 'M': 40, 'a16_us': 54.5, 'a8_us': 69.8, 'cublas_bf16_us': 47.6, 'a16_tflops': 22.5, 'a8_tops': 17.6, 'w_gbps_a16': 140.8}
+{'layer': 'qkv', 'M': 64, 'a16_us': 56.1, 'a8_us': 70.1, 'cublas_bf16_us': 45.9, 'a16_tflops': 35.0, 'a8_tops': 28.0, 'w_gbps_a16': 136.8}
+{'layer': 'qkv', 'M': 100, 'a16_us': 133.9, 'a8_us': 90.1, 'cublas_bf16_us': 53.9, 'a16_tflops': 22.9, 'a8_tops': 34.0, 'w_gbps_a16': 57.3}
+{'layer': 'qkv', 'M': 256, 'a16_us': 171.7, 'a8_us': 133.2, 'cublas_bf16_us': 80.1, 'a16_tflops': 45.7, 'a8_tops': 58.9, 'w_gbps_a16': 44.7}
+{'layer': 'qkv', 'M': 2048, 'a16_us': 1312.1, 'a8_us': 1035.8, 'cublas_bf16_us': 565.3, 'a16_tflops': 47.9, 'a8_tops': 60.6, 'w_gbps_a16': 5.8}
+{'layer': 'qkv', 'M': 8192, 'a16_us': 5632.9, 'a8_us': 3881.2, 'cublas_bf16_us': 2638.9, 'a16_tflops': 44.6, 'a8_tops': 64.7, 'w_gbps_a16': 1.4}
+{'layer': 'out_gate', 'M': 1, 'a16_us': 65.2, 'a8_us': 96.7, 'cublas_bf16_us': 41.8, 'a16_tflops': 0.4, 'a8_tops': 0.3, 'w_gbps_a16': 104.5}
+{'layer': 'out_gate', 'M': 7, 'a16_us': 63.2, 'a8_us': 95.0, 'cublas_bf16_us': 46.5, 'a16_tflops': 3.0, 'a8_tops': 2.0, 'w_gbps_a16': 107.8}
+{'layer': 'out_gate', 'M': 16, 'a16_us': 63.0, 'a8_us': 95.4, 'cublas_bf16_us': 46.8, 'a16_tflops': 6.9, 'a8_tops': 4.6, 'w_gbps_a16': 108.2}
+{'layer': 'out_gate', 'M': 24, 'a16_us': 64.3, 'a8_us': 98.9, 'cublas_bf16_us': 44.9, 'a16_tflops': 10.2, 'a8_tops': 6.6, 'w_gbps_a16': 106.0}
+{'layer': 'out_gate', 'M': 32, 'a16_us': 62.8, 'a8_us': 95.2, 'cublas_bf16_us': 43.9, 'a16_tflops': 13.9, 'a8_tops': 9.2, 'w_gbps_a16': 108.5}
+{'layer': 'out_gate', 'M': 40, 'a16_us': 70.5, 'a8_us': 80.8, 'cublas_bf16_us': 46.6, 'a16_tflops': 15.5, 'a8_tops': 13.5, 'w_gbps_a16': 96.7}
+{'layer': 'out_gate', 'M': 64, 'a16_us': 72.8, 'a8_us': 82.0, 'cublas_bf16_us': 46.8, 'a16_tflops': 24.0, 'a8_tops': 21.3, 'w_gbps_a16': 93.6}
+{'layer': 'out_gate', 'M': 100, 'a16_us': 171.4, 'a8_us': 107.0, 'cublas_bf16_us': 53.9, 'a16_tflops': 15.9, 'a8_tops': 25.5, 'w_gbps_a16': 39.8}
+{'layer': 'out_gate', 'M': 256, 'a16_us': 206.4, 'a8_us': 144.4, 'cublas_bf16_us': 95.8, 'a16_tflops': 33.8, 'a8_tops': 48.3, 'w_gbps_a16': 33.0}
+{'layer': 'out_gate', 'M': 2048, 'a16_us': 1267.5, 'a8_us': 926.6, 'cublas_bf16_us': 567.4, 'a16_tflops': 44.1, 'a8_tops': 60.3, 'w_gbps_a16': 5.4}
+{'layer': 'out_gate', 'M': 8192, 'a16_us': 4863.2, 'a8_us': 3464.4, 'cublas_bf16_us': 2279.3, 'a16_tflops': 45.9, 'a8_tops': 64.5, 'w_gbps_a16': 1.4}
+{'layer': 'o_proj', 'M': 1, 'a16_us': 38.3, 'a8_us': 70.5, 'cublas_bf16_us': 35.8, 'a16_tflops': 0.7, 'a8_tops': 0.4, 'w_gbps_a16': 178.0}
+{'layer': 'o_proj', 'M': 7, 'a16_us': 38.5, 'a8_us': 71.6, 'cublas_bf16_us': 40.5, 'a16_tflops': 5.0, 'a8_tops': 2.7, 'w_gbps_a16': 177.0}
+{'layer': 'o_proj', 'M': 16, 'a16_us': 38.6, 'a8_us': 69.6, 'cublas_bf16_us': 40.8, 'a16_tflops': 11.3, 'a8_tops': 6.3, 'w_gbps_a16': 176.6}
+{'layer': 'o_proj', 'M': 24, 'a16_us': 37.5, 'a8_us': 68.7, 'cublas_bf16_us': 38.5, 'a16_tflops': 17.4, 'a8_tops': 9.5, 'w_gbps_a16': 181.6}
+{'layer': 'o_proj', 'M': 32, 'a16_us': 39.4, 'a8_us': 72.0, 'cublas_bf16_us': 38.7, 'a16_tflops': 22.1, 'a8_tops': 12.1, 'w_gbps_a16': 172.9}
+{'layer': 'o_proj', 'M': 40, 'a16_us': 36.8, 'a8_us': 69.3, 'cublas_bf16_us': 38.3, 'a16_tflops': 29.6, 'a8_tops': 15.7, 'w_gbps_a16': 185.2}
+{'layer': 'o_proj', 'M': 64, 'a16_us': 37.1, 'a8_us': 69.9, 'cublas_bf16_us': 39.1, 'a16_tflops': 47.1, 'a8_tops': 25.0, 'w_gbps_a16': 183.9}
+{'layer': 'o_proj', 'M': 100, 'a16_us': 88.3, 'a8_us': 70.3, 'cublas_bf16_us': 45.1, 'a16_tflops': 30.9, 'a8_tops': 38.8, 'w_gbps_a16': 77.2}
+{'layer': 'o_proj', 'M': 256, 'a16_us': 140.3, 'a8_us': 104.2, 'cublas_bf16_us': 71.7, 'a16_tflops': 49.7, 'a8_tops': 67.0, 'w_gbps_a16': 48.6}
+{'layer': 'o_proj', 'M': 2048, 'a16_us': 1122.7, 'a8_us': 897.4, 'cublas_bf16_us': 571.0, 'a16_tflops': 49.7, 'a8_tops': 62.2, 'w_gbps_a16': 6.1}
+{'layer': 'o_proj', 'M': 8192, 'a16_us': 4936.8, 'a8_us': 3268.2, 'cublas_bf16_us': 2293.0, 'a16_tflops': 45.2, 'a8_tops': 68.3, 'w_gbps_a16': 1.4}
+{'layer': 'gate_up', 'M': 1, 'a16_us': 131.3, 'a8_us': 130.4, 'cublas_bf16_us': 309.7, 'a16_tflops': 2.0, 'a8_tops': 2.0, 'w_gbps_a16': 506.2}
+{'layer': 'gate_up', 'M': 7, 'a16_us': 130.7, 'a8_us': 136.4, 'cublas_bf16_us': 312.9, 'a16_tflops': 14.2, 'a8_tops': 13.6, 'w_gbps_a16': 508.4}
+{'layer': 'gate_up', 'M': 16, 'a16_us': 133.2, 'a8_us': 135.9, 'cublas_bf16_us': 316.2, 'a16_tflops': 31.9, 'a8_tops': 31.3, 'w_gbps_a16': 499.0}
+{'layer': 'gate_up', 'M': 24, 'a16_us': 180.5, 'a8_us': 176.2, 'cublas_bf16_us': 350.4, 'a16_tflops': 35.3, 'a8_tops': 36.2, 'w_gbps_a16': 368.2}
+{'layer': 'gate_up', 'M': 32, 'a16_us': 185.7, 'a8_us': 371.1, 'cublas_bf16_us': 436.8, 'a16_tflops': 45.8, 'a8_tops': 22.9, 'w_gbps_a16': 357.9}
+{'layer': 'gate_up', 'M': 40, 'a16_us': 430.6, 'a8_us': 582.9, 'cublas_bf16_us': 359.3, 'a16_tflops': 24.7, 'a8_tops': 18.2, 'w_gbps_a16': 154.3}
+{'layer': 'gate_up', 'M': 64, 'a16_us': 350.0, 'a8_us': 448.4, 'cublas_bf16_us': 384.2, 'a16_tflops': 48.6, 'a8_tops': 37.9, 'w_gbps_a16': 189.9}
+{'layer': 'gate_up', 'M': 100, 'a16_us': 995.8, 'a8_us': 609.5, 'cublas_bf16_us': 375.8, 'a16_tflops': 26.7, 'a8_tops': 43.6, 'w_gbps_a16': 66.7}
+{'layer': 'gate_up', 'M': 256, 'a16_us': 1695.2, 'a8_us': 1071.6, 'cublas_bf16_us': 612.3, 'a16_tflops': 40.1, 'a8_tops': 63.5, 'w_gbps_a16': 39.2}
+{'layer': 'gate_up', 'M': 2048, 'a16_us': 11926.9, 'a8_us': 7620.7, 'cublas_bf16_us': 6262.3, 'a16_tflops': 45.6, 'a8_tops': 71.4, 'w_gbps_a16': 5.6}
+{'layer': 'gate_up', 'M': 8192, 'a16_us': 48571.6, 'a8_us': 30692.0, 'cublas_bf16_us': 25597.6, 'a16_tflops': 44.8, 'a8_tops': 70.9, 'w_gbps_a16': 1.4}
+{'layer': 'down', 'M': 1, 'a16_us': 113.3, 'a8_us': 167.5, 'cublas_bf16_us': 162.2, 'a16_tflops': 1.2, 'a8_tops': 0.8, 'w_gbps_a16': 293.4}
+{'layer': 'down', 'M': 7, 'a16_us': 96.7, 'a8_us': 135.4, 'cublas_bf16_us': 186.9, 'a16_tflops': 9.6, 'a8_tops': 6.9, 'w_gbps_a16': 343.5}
+{'layer': 'down', 'M': 16, 'a16_us': 103.4, 'a8_us': 135.9, 'cublas_bf16_us': 189.6, 'a16_tflops': 20.6, 'a8_tops': 15.6, 'w_gbps_a16': 321.3}
+{'layer': 'down', 'M': 24, 'a16_us': 176.0, 'a8_us': 235.6, 'cublas_bf16_us': 172.8, 'a16_tflops': 18.1, 'a8_tops': 13.5, 'w_gbps_a16': 188.8}
+{'layer': 'down', 'M': 32, 'a16_us': 183.8, 'a8_us': 235.4, 'cublas_bf16_us': 173.6, 'a16_tflops': 23.1, 'a8_tops': 18.1, 'w_gbps_a16': 180.8}
+{'layer': 'down', 'M': 40, 'a16_us': 165.2, 'a8_us': 232.5, 'cublas_bf16_us': 169.1, 'a16_tflops': 32.2, 'a8_tops': 22.9, 'w_gbps_a16': 201.1}
+{'layer': 'down', 'M': 64, 'a16_us': 175.5, 'a8_us': 243.2, 'cublas_bf16_us': 184.5, 'a16_tflops': 48.5, 'a8_tops': 35.0, 'w_gbps_a16': 189.3}
+{'layer': 'down', 'M': 100, 'a16_us': 556.4, 'a8_us': 352.6, 'cublas_bf16_us': 195.7, 'a16_tflops': 23.9, 'a8_tops': 37.7, 'w_gbps_a16': 59.7}
+{'layer': 'down', 'M': 256, 'a16_us': 868.7, 'a8_us': 595.2, 'cublas_bf16_us': 316.5, 'a16_tflops': 39.2, 'a8_tops': 57.2, 'w_gbps_a16': 38.3}
+{'layer': 'down', 'M': 2048, 'a16_us': 6108.0, 'a8_us': 4013.4, 'cublas_bf16_us': 3072.3, 'a16_tflops': 44.6, 'a8_tops': 67.8, 'w_gbps_a16': 5.4}
+{'layer': 'down', 'M': 8192, 'a16_us': 23762.9, 'a8_us': 15750.9, 'cublas_bf16_us': 12887.8, 'a16_tflops': 45.8, 'a8_tops': 69.1, 'w_gbps_a16': 1.4}
+{'layer': 'lm_head', 'M': 1, 'a16_us': 649.6, 'a8_us': 927.6, 'cublas_bf16_us': 2262.3, 'a16_tflops': 2.1, 'a8_tops': 1.4, 'w_gbps_a16': 517.6}
+{'layer': 'lm_head', 'M': 7, 'a16_us': 1213.9, 'a8_us': 949.9, 'cublas_bf16_us': 1663.6, 'a16_tflops': 7.8, 'a8_tops': 9.9, 'w_gbps_a16': 277.0}
+{'layer': 'lm_head', 'M': 16, 'a16_us': 1137.4, 'a8_us': 1030.2, 'cublas_bf16_us': 1628.4, 'a16_tflops': 18.9, 'a8_tops': 20.9, 'w_gbps_a16': 295.6}
+{'layer': 'lm_head', 'M': 64, 'a16_us': 2605.8, 'a8_us': 2421.2, 'cublas_bf16_us': 1891.9, 'a16_tflops': 33.0, 'a8_tops': 35.5, 'w_gbps_a16': 129.0}
+{'layer': 'lm_head', 'M': 100, 'a16_us': 4861.5, 'a8_us': 2757.0, 'cublas_bf16_us': 2390.8, 'a16_tflops': 27.7, 'a8_tops': 48.8, 'w_gbps_a16': 69.2}
+{'layer': 'lm_head', 'M': 256, 'a16_us': 7661.8, 'a8_us': 4916.0, 'cublas_bf16_us': 4506.3, 'a16_tflops': 44.9, 'a8_tops': 70.0, 'w_gbps_a16': 43.9}
+{"exact": {"model.language_model.layers.0.self_attn.q_proj": 0, "model.language_model.layers.51.mlp.down_proj": 0, "lm_head": 0, "model.language_model.layers.3.self_attn.o_proj": 0}, "act_quant_exact": true, "a8_rel": {"model.language_model.layers.0.self_attn.q_proj": 0.003890070795642944, "model.language_model.layers.51.mlp.down_proj": 0.0038892096230073456, "lm_head": 0.0038904573542451583, "model.language_model.layers.3.self_attn.o_proj": 0.0038900563714646926}, "act_quant_amax_matches": true, "linear_ms_per_8192_tokens_a16": 4563.9, "linear_only_prefill_tok_s_a16": 1795, "linear_ms_per_8192_tokens_a8": 2966.9, "linear_only_prefill_tok_s_a8": 2761, "linear_ms_per_8192_tokens_cublas_bf16": 2376.2, "linear_only_prefill_tok_s_cublas_bf16": 3447, "ok": true}
+GPU_KERNELS_OK
