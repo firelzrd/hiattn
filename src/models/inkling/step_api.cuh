@@ -109,6 +109,7 @@ void Engine::fake_depth(int n) {   // bench only: decode as if n tokens were in 
     p_->reset();
     Impl& q = *p_;
     for (int a = 0; a < NAPP; a++) {   // zero K / V: reset() keeps the caches (a real context rewrites every slot it reads)
+        if (q.hia_ram && !q.A[a].ring) continue;   // pages: zeroed when mapped
         if (q.tpc) {   // [ink-tp-dec1] the rank's K / V allocation
             CU(cudaMemsetAsync(q.A0[a].K0, 0, q.A0[a].kvb, q.st));
             CU(cudaMemsetAsync(q.A0[a].V0, 0, q.A0[a].kvb, q.st));
@@ -126,6 +127,84 @@ void Engine::fake_depth(int n) {   // bench only: decode as if n tokens were in 
         }
     p_->pos = n;
     CU(cudaStreamSynchronize(p_->st));
+}
+void Engine::hia_set(int step_from, int prompt_from, int at, bool clear) {
+    if (TP_OUTER) return tp_all_v(p_->tpc, [=](Engine& e, int) { e.hia_set(step_from, prompt_from, at, clear); });
+    p_->hia_min = step_from;
+    p_->hia_pmin = prompt_from;
+    if (clear) p_->reset();
+    if (at >= 0) p_->pos = at;
+    CU(cudaStreamSynchronize(p_->st));
+}
+// Whole steps and a short prompt are timed at two depths of a synthetic context (zero K / V) with attention over all keys
+// and with the index; both times are lines in the depth, and the index takes over where they cross. Steps: the drafter's
+// block and a verify of 4 rows, without the drafter one row. INK_HIA_MIN / INK_HIA_PPMIN given: not measured.
+void Engine::hia_calibrate() {
+    Impl& q = p_->tpc ? *p_->tpc->R[0] : *p_;
+    if (!q.hia_on) return;
+    const bool steps = !getenv("INK_HIA_MIN"), prompts = !getenv("INK_HIA_PPMIN") && q.hia_pmin != INT_MAX && q.hia_play;
+    int vram = q.hia_vram_rows();   // past this depth the index always
+    const int rows = std::min({max_ctx(), q.slim[q.cur], (q.lazy ? q.lz_live : q.POOL) - q.sbase[q.cur]});   // the selected slot's
+    if (p_->tpc)
+        for (auto* r : p_->tpc->R) vram = std::min(vram, r->hia_vram_rows());
+    const int n = std::min(2048, q.ch), d0 = 16384, d1 = std::min(65536, (std::min(rows, vram) - n - 64) / 1024 * 1024), none = INT_MAX;
+    int from[2] = {q.hia_min, q.hia_pmin};
+    for (int k = 0; k < 2; k++) from[k] = k && !q.hia_play ? none : std::min(from[k], vram);
+    if ((!steps && !prompts) || d1 < 2 * d0) return hia_set(from[0], from[1], -1, true);
+    typedef std::chrono::steady_clock clk;
+    const auto begin = clk::now();
+    std::vector<int> ids(n);
+    for (int i = 0; i < n; i++) ids[i] = 1000 + (i * 7919) % 150000;
+    const bool dr = drafter_on();
+    auto step_ms = [&](int at, int m) {
+        hia_set(m, none, at, true);
+        double v = 0, d = 0;
+        int x = 1000;
+        for (int w = 0; w < 2; w++) {   // the first round records the graphs
+            if (dr) {
+                bench_spec(4, 12, &v, &d);
+                continue;
+            }
+            for (int i = 0; i < 4; i++) x = step(x);
+            sync();
+            const auto t = clk::now();
+            for (int i = 0; i < 12; i++) x = step(x);
+            v = std::chrono::duration<double, std::milli>(clk::now() - t).count() / 12;
+        }
+        return v + d;
+    };
+    auto prompt_ms = [&](int at, int m) {
+        double v = 1e30;
+        for (int w = 0; w < 3; w++) {   // the first round loads the kernels and makes the index
+            hia_set(none, m, at, w == 0);
+            sync();
+            const auto t = clk::now();
+            prefill(ids.data(), n);
+            sync();
+            if (w) v = std::min(v, std::chrono::duration<double, std::milli>(clk::now() - t).count());
+        }
+        return v;
+    };
+    for (int kind = 0; kind < 2; kind++) {
+        if (!(kind ? prompts : steps)) continue;
+        double t[2][2];
+        for (int i = 0; i < 2; i++)
+            for (int h = 0; h < 2; h++) {
+                const int at = i ? d1 : d0, m = h ? 0 : none;
+                t[h][i] = kind ? prompt_ms(at, m) : step_ms(at, m);
+            }
+        const double bf = (t[0][1] - t[0][0]) / (d1 - d0), bh = (t[1][1] - t[1][0]) / (d1 - d0);
+        const double x = d0 + (t[1][0] - t[0][0]) / (bf - bh);
+        const int least = kind ? Impl::QF_GMAX : 4096;
+        from[kind] = bf <= bh || x > 1e9 ? none : std::max(least, ((int)std::max(x, 0.) + 255) / 256 * 256);
+        from[kind] = std::min(from[kind], vram);
+        fprintf(stderr, "[ink] %s: all keys %.2f and %.2f ms, index %.2f and %.2f ms at %d and %d cells: ", kind ? "prompt of 2048 rows" : dr ? "draft + 4 rows" : "step",
+                t[0][0], t[0][1], t[1][0], t[1][1], d0, d1);
+        if (from[kind] == none) fprintf(stderr, "the index is not used\n");
+        else fprintf(stderr, "the index from %d cells\n", from[kind]);
+    }
+    hia_set(from[0], from[1], -1, true);
+    fprintf(stderr, "[ink] indexed attention calibrated in %.1f s\n", std::chrono::duration<double>(clk::now() - begin).count());
 }
 // prefill in chunks; hid (optional): final normed hidden fp32 for every token [n][H]
 void Engine::prefill(const int* ids, int n, float* hid) {

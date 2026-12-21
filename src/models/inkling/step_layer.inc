@@ -163,11 +163,15 @@
                                                                    pcP(T, y) ? y.dq : 0, pcP(T, y) ? y.dr : 0, pcP(T, y) ? y.ds : 0);
             if (!kv_skip) kv_rows(y, s, T);
         }
-        if (vR && tps && !sh.nkv()) {   // [ink-tp-dec1] a rank without attention heads
+        const bool hia_f = dec && y.full && nkvA() && (vR ? hia_any : hia_bucket(cur, pos, T) > 0);
+        auto hia_no = [&](int j) { return hia_f && hia_of_row[j]; };   // row j of a row step is not read by the kernels over all keys
+        if (hia_f && (!vR || hia_all)) hia_attn(y, app(l, p));
+        else if (vR && tps && !sh.nkv()) {   // [ink-tp-dec1] a rank without attention heads
         } else if (vR) {   // per-row split counts = the one-step counts at each row's position; rows of one step may use both
             // forms (one launch each, the other form's rows exit at once): a row's form depends on its position only
             bool anyTb = false, allTb = true;
             for (int j = 0; j < vR; j++) {
+                if (hia_no(j)) continue;
                 const bool t = tbOn(rpos_h[j], !y.full);
                 anyTb |= t;
                 allTb &= t;
@@ -178,7 +182,7 @@
                 at.ldp = y.NP;
                 int nsx = 1;
                 for (int j = 0; j < vR; j++) {
-                    at.nsv[j] = tbOn(rpos_h[j], !y.full) ? -1 : splits1(rpos_h[j], !y.full);
+                    at.nsv[j] = hia_no(j) || tbOn(rpos_h[j], !y.full) ? -1 : splits1(rpos_h[j], !y.full);
                     nsx = std::max(nsx, at.nsv[j]);
                 }
                 at.projT = y.projT;
@@ -194,7 +198,7 @@
                 bool same = true;
                 int nsx = 1;
                 for (int j = 0; j < vR; j++) {
-                    const bool t = tbOn(rpos_h[j], !y.full);
+                    const bool t = !hia_no(j) && tbOn(rpos_h[j], !y.full);
                     at.Cv[j] = t ? tbC(rpos_h[j], !y.full) : 0;
                     same &= at.Cv[j] == at.Cv[0];
                     if (t) nsx = std::max(nsx, splits1(rpos_h[j], !y.full));
@@ -215,6 +219,7 @@
                     else go(ny <= 128 && ab != 129 ? k_attn_tb3<false, 4> : k_attn_tb3<false>, 0, dim3(nkvA(), ny, S.nz), 128, at);
                 }
             }
+            if (hia_f) hia_attn(y, app(l, p));
         } else {
             const int ns = attn_splits(T, !y.full);
             ICHECK(!tps || ((T == 1 || pfx) && (ab == 0 || ab == 80)), "TP: attention form (T %d, A/B %d)", T, ab);

@@ -21,12 +21,14 @@ Engine::Engine(const Opts& o) : p_(nullptr) {
     if (devs.empty() && getenv("QE_DEVICES")) devs = csv_ints(getenv("QE_DEVICES"));
     if (devs.size() > 1) {
         tp_init(o, devs);
+        hia_calibrate();
         return;
     }
     // N = 1: the planner's shard is the whole model, i.e. the one-card engine itself (no ranks, no collectives)
     if (!devs.empty()) fprintf(stderr, "[ink] TP 1 rank on device %d: the one-card engine\n%s", devs[0], tp_plan_str(tp_plan(1)).c_str());
     p_ = new Impl;
     impl_init(p_, o, devs.empty() ? 0 : devs[0]);
+    hia_calibrate();
 }
 static void impl_init(Engine::Impl* p_, const Opts& o, int dev) {
     p_->o = o;

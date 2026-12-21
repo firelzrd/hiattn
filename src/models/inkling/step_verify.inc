@@ -210,6 +210,7 @@
             int nsx = 1, cm = 1 << 30;
             for (int j = 0; j < MROW; j++) Tb[j] = 0;
             for (int j = 0; j < k; j++) {
+                if (g && hia_of_row[j]) continue;   // [hia] not read by these kernels
                 const bool t = tbOn(rpos_h[j], local);
                 S.any |= t;
                 S.all &= t;
@@ -280,6 +281,7 @@
     bool launch_dbg = getenv("INK_LNDBG") != nullptr;   // row steps: eager / captured / replayed (INK_RGSTAT=1 prints them at exit)
     void rows_run(int k) {
         tp_tick();
+        hia_rows_step(k);
         tb_prep(k);
         if (getenv("INK_NOGRAPH") || dumping || (tpc && !tpc->push)) verify_body(k);   // [ink-tp-dec1] direct collectives: eager; review6 L6: dumps eager
         else {
@@ -287,6 +289,8 @@
             // with rows of the k_attn_tc form (or A/B 125) keep the per-row key.
             std::vector<int> key = {k, nseg_h, rows_batch, filt_rows(k)};   // [ink-samp-dev] filter kernels in the head
             key.push_back(steer_rows(k));   // [ink-steer] the steered variant (the steering kernels in the body)
+            if (hia_any)
+                for (const HiaSeg& g : hia_seg) key.insert(key.end(), {-g.b, g.G, g.sl, sbase[g.sl]});
             for (int g = 0; g < 2; g++) {
                 key.push_back(tbs[g].ny);
                 key.push_back(tbs[g].one);
@@ -578,6 +582,7 @@
     float* hdp = nullptr;
     void draft_run() {
         if (dr_coll()) tp_tick();   // [ink-tp-drv2]
+        const int hb = hia_dstep(cur, pos);
         auto launch = [&] {
             dr_block();
             CU(cudaMemcpyAsync(hdr, DTOK, DB * 4, cudaMemcpyDeviceToHost, st));
@@ -585,7 +590,7 @@
         };
         if (getenv("INK_NOGRAPH") || (dr_coll() && !tpc->push)) launch();   // [ink-tp-drv2] direct collectives: eager
         else {
-            if (dgraph && dns_cap != dns_g(pos)) {   // [ink-dr-nsg] the global-layer split count changed with depth
+            if (dgraph && (dns_cap != dns_g(pos) || cap_hia_d != hb)) {   // [ink-dr-nsg] the global-layer split count changed with depth
                 CU(cudaGraphExecDestroy(dgraph));
                 dgraph = nullptr;
             }
@@ -593,6 +598,7 @@
                 cudaGraph_t g;
                 capturing = true;
                 dns_cap = dns_g(pos);
+                cap_hia_d = hb;
                 CU(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
                 launch();
                 CU(cudaStreamEndCapture(st, &g));

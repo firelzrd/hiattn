@@ -100,6 +100,8 @@ public:
     void last_hidden(float* out);
     void row_hidden(int row, float* out);   // [ink-tp-tcx] tests: [H] final normed hidden of row `row` of the last row step   // [H] final normed hidden of the last step
     void fake_depth(int n);   // bench only: set the position without a prefill (speed at depth)
+    void hia_calibrate();     // INK_HIA: the lengths from which steps and prompts use the index (at the end of the load)
+    void hia_set(int step_from, int prompt_from, int at, bool clear);   // (its parts: the two lengths; the position, >= 0)
     void set_ab(int v);   // A/B variant (development); recaptures the step graph
     // speculative decoding (Opts::drafter): one step = drafter block + verify of k rows (anchor + k-1 drafts).
     // anchor = the last emitted token (not yet in the cache); out gets the emitted tokens (accepted drafts + the

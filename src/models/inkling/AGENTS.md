@@ -21,7 +21,8 @@ Engine::Impl` (its member functions and fields); pieces are not standalone heade
 | `load_upload.inc`, `load_tp.inc`, `load.inc`, `memory.inc` | weight uploads + load self-tests; a rank's part of a layer; `load()`; memory fit and state allocation |
 | `prefill_impl.inc` | prefill path of `Impl` (kernels: `kernels/prefill.cuh`) |
 | `drafter.inc` | DSpark drafter host side |
-| `step_ops.inc`, `step_layer.inc`, `step_verify.inc`, `step.inc`, `step_rows.inc` | GEMM / launch helpers; one layer application (`layer_`); lookup, forward, graphs, verify; plain step; batched row / speculative steps |
+| `attention_hia.inc` | indexed attention (`INK_HIA=1`): the index of each global application, its slots, K / V pages in RAM, launches for steps, drafter and prompts |
+| `step_ops.inc`, `step_layer.inc`, `step_verify.inc`, `step.inc`, `step_rows.inc` | GEMM / launch helpers; one layer application (`layer_`); lookup, forward, graphs, verify; plain step; batched row / speculative steps (with `INK_HIA`, the row budget's table of step times, `INK_POLTAB`) |
 | `step_api.cuh`, `capi_hooks.cuh` | `Engine` entry points; `Engine` methods of the server (pool, lazy slots, rings, spec stats; own `namespace ink` blocks) |
 | `capi.cpp`, `capi.h`, `capi_cache.cpp` | C API of `libqinkling.so` (server/qe_capi.h); handle, slot pool; prompt cache across slots / host-RAM archive |
 | `main.cpp` | `ink_run` CLI (spec / dump / bench modes) |
@@ -34,10 +35,10 @@ attention), `router.cuh`, `step_fold.cuh` (T = 1 folds), `step_gemv.cuh`, `forma
 `head_argmax.cuh`, `moe_gu.cuh`, `moe_dn.cuh`, `moe_tcx.cuh` (hybrid tensor-core experts, opt-in), `moe_dn8.cuh`,
 `head.cuh` (exact two-stage head), `step_rows.cuh` (verify rows), `drafter.cuh`, `format_g15_tc.cuh` (tensor-core G15
 GEMV), `exchange_ar.cuh` (TP-N all-reduce), `sample_head.cuh` (filtered sampling), `attention_tb.cuh`,
-`attention_tc3.cuh`, `attention_tb3.cuh` (decode attention forms); `prefill.cuh` is self-contained (only `engine.h`) and
+`attention_tc3.cuh`, `attention_tb3.cuh` (decode attention forms), `attention_hia.cuh` (attention over the rows the index chose); `prefill.cuh` is self-contained (only `engine.h`) and
 included first.
 
-From common: none (shared code used: `src/common/{json,memory_vmm,kv_slots,kv_order,steer,gpu_diag}.h`).
+From common: `src/common/kernels/hiattn/` (the index: `core.cuh`, `shape.cuh`, `pool.cuh`, `planes.cuh`, `tiers.cuh`; shared code used: `src/common/{json,memory_vmm,kv_slots,kv_order,steer,gpu_diag}.h`).
 
 Not used: config, tier (constants in `engine.h`; every expert stays on the card).
 
@@ -64,4 +65,6 @@ script checks `k_q8tc` / `k_q8w` / `k_dec8` for register spills: a spill warning
 ## Pitfalls
 
 - `*.inc` pieces are members of `Engine::Impl`: code moved out of the struct (or into it) changes meaning.
+- Whatever writes K / V rows outside a step must call `hia_touch_rows` (or `hia_touch` of the slot): the index would keep
+  summaries of the old rows.
 - `kernels/prefill.cuh` must stay self-contained: include nothing but `engine.h`.

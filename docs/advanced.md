@@ -1291,6 +1291,29 @@ best.
 The other `INK_*` names the engine reads are kernel variants, self-tests and traces (`INK_TB*`, `INK_TCX*`, `INK_Q8*`,
 `INK_PF*`, `INK_*_CHK`, `INK_PROF`, `INK_VIRTUAL_TP` and similar); they are for engine work, not for serving.
 
+#### Indexed attention for long contexts (opt-in)
+
+`INK_HIA=1` switches the 8 global attention applications (and the drafter's global layer) to Hierarchical Indexed
+Attention once a context is long. Older keys are summarised in chunks of 128 tokens; every token ranks the chunks, scans
+the keys of the best ones, reads the best groups of 8 keys exactly, and lets summaries stand in for the rest. Nothing is
+trained. **Trade-off:** the output is no longer that of full attention. Without `INK_HIA` nothing changes.
+
+| setting | default | what it does |
+|---|---|---|
+| `INK_HIA` | off | `1`: indexed attention. The load takes about 5 s longer: steps and prompts are timed with and without the index, and it is used from the depth where it is faster |
+| `INK_HIA_MIN`, `INK_HIA_PPMIN` | measured at the start | the depth in tokens from which steps / prompts use the index; with both given nothing is timed |
+| `INK_HIA_PP` | `1` | `0`: prompts always read every key |
+| `INK_HIA_PPREAD` | `2048` | groups of 8 keys read exactly by each piece of 128 prompt tokens |
+| `HIATTN_READ`, `HIATTN_OPEN` | `512`, `384` | groups read exactly and chunks opened by a step of one token |
+| `HIATTN_READ_GROUPS` | - | `a,b,c,d`: groups read in each quarter of the global applications, instead of `HIATTN_READ` |
+| `INK_HIA_RAM` | off | `1`: the older K/V of the global applications go to host RAM when VRAM is used up, first those of the slot that holds the most VRAM; a slot with K/V in RAM uses the index from 4,096 tokens (prompts from 16,384); for contexts that do not fit otherwise |
+| `INK_HIA_VRAM` | what is left | VRAM in MiB per card for those K/V |
+| `INK_HIA_POOL` | `2048` | VRAM in MiB per card for copies of the chosen K/V that are in RAM |
+| `HIATTN_POOL_BITS` | `4` | bits of those copies; `16`: exact copies, of which fewer fit (slower) |
+| `INK_POLTAB` | with `INK_HIA`: `~/.cache/qengine/poltab-<model>-<setup>.txt` | the file of step times by which the server chooses the drafted rows of a step, instead of the times it measures; with `INK_HIA` the text then is the same in each run (the keys read depend on the rows of the step). A range of depths is measured until it has 64 steps, then it is fixed and written to the file; later runs read it (a range with fewer steps is still measured, so its text can still differ). `0`: always the measured times (the default without `INK_HIA`) |
+
+It needs one rank per card.
+
 ## Converter settings (`tools/qengine_convert.py`)
 
 The converter's options beyond the [guide](convert.md). Flags go to the subcommand (`convert`, `report`, ...).

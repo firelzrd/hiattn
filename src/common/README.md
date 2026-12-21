@@ -38,6 +38,7 @@ in `CMakeLists.txt`.
 | `xchg_seq.h` | flag protocol of the 27B KV-split exchange | `xchg_seq_unit` |
 | `ops.cu`, `ops_*.cuh`, `dn_chunk.cu` | norms, RoPE, attention prep, Gated DeltaNet; its chunked prefill form | |
 | `attn_prefill.cu`, `attention_*.cuh` | tensor-core prefill attention, FP8 KV cache | |
+| `hiattn/` (`core.cuh`, `shape.cuh`, `pool.cuh`, `planes.cuh`, `tiers.cuh`) | indexed attention (HIA): the index, the choice of the rows a query reads, attention over them, pools and planes of K / V in RAM; header-only, included by an engine (Inkling) | |
 | `head4r.cu`, `sample.cu`, `sample_rng.h`, `spec.cuh` | INT4-screened verify head; sampling and its random numbers; device-side draft bookkeeping | `sample_rng_unit` |
 | `sample.cuh` | forwarder to `../sample.cuh` | |
 | `steer.cu`, `watchdog.cu` | steering kernels; spin-wait watchdog | |

@@ -37,7 +37,7 @@
     int rows_at(int nb) const { return lazy ? slotp::pool_rows_at(lz_budget, nb, lz_ringb, lz_stepb, lz_pg, POOL) : POOL; }
     // the possibility of lazy ring sets on this card (the fit asks before it charges one ring set)
     bool lazy_possible() {
-        if (tps || (S <= 1 && !lazy_forced())) return false;
+        if (tps || hia_ram_asked() || (S <= 1 && !lazy_forced())) return false;
 #ifdef _WIN32
         return false;   // (as the Qwen4 lazy blocks: device VMM under WDDM untested)
 #else

@@ -1,9 +1,11 @@
 // Inkling engine: reset, GEMM wrappers, launch helpers, K/V rows, layer_cut. Lines 7372-7545 of src/inkling/ink.cu before the split.
 // Holds: reset, gemm, gemm2, dec16, go, copy_go, bresZ_go, bres_go, kv_rows, layer_cut.
 // A piece of engine.cu, included there inside struct Engine::Impl (namespace ink) after drafter.inc; not a standalone header.
-    void reset() {
+    // kept: the slot's K / V rows stay in place (ring_load); the index forgets them all the same
+    void reset(bool kept = false) {
         ring_finalize();
         pos = 0;
+        hia_touch(cur, 0, kept);
         plain_left = n_ds = since_tp = 0;   // [ink-dpol] a new context: costs re-measured from the next step on
         plain_run = 32;
         e_tp = e_rn = e_rt = 0;

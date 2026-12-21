@@ -317,8 +317,11 @@
         k_dqk<<<dim3(R, nq + nk), 128, 0, st>>>(q);
         A_dattn da = a0;
         da.kv0 = sh.kv0;
-        k_dattnL<<<dim3(nk, ns, R / 4), 128, 0, st>>>(da);
-        k_dcomb<<<dim3(nq, R), 128, 0, st>>>(DPM, DPL, DPA, ns, DAO, sh.q0);
+        if (i == 1 && hia_dany) hia_dattn(da, ns, sh.q0, nq, nk);
+        else {
+            k_dattnL<<<dim3(nk, ns, R / 4), 128, 0, st>>>(da);
+            k_dcomb<<<dim3(nq, R), 128, 0, st>>>(DPM, DPL, DPA, ns, DAO, sh.q0);
+        }
         float* dp = DPT + (size_t)(dpar++ & 1) * NDS * DB * H;   // review5 M2 parities (shared with drs_mlp)
         gemm_bx(d.Wor, H, nq * HD, DAO + (size_t)sh.q0 * HD, QD, R, dp, H, 0.f);
         for (int c0 = 0; c0 < R; c0 += MROW) tp_ar(drs_next(), dp + (size_t)c0 * H, std::min(MROW, R - c0), 0, DSUM + (size_t)c0 * H);
@@ -412,9 +415,12 @@
             k_dqk<<<dim3(DB, NQ + NKV), 128, 0, st>>>(A_dqk{DQKVb, d.qn, d.kn, DQ, dK(i), dV(i), dKS(i), dVS(i), dcap[i], i != 1, dan});
             const int ns = i == 1 ? dns_g(pos) : ab == 63 ? DNS_L : DNS_LL;   // [ink-dr-attn-l]: 32 local splits
             const A_dattn da{DQ, dK(i), dV(i), dKS(i), dVS(i), dcap[i], i != 1, i != 1, dan, DPM, DPL, DPA};
+            if (i == 1 && hia_dany) hia_dattn(da, ns, 0, NQ, NKV);
+            else {
             if (ab == 63) k_dattn<<<dim3(NQ, DB, ns), 128, 0, st>>>(da);   // A/B 63: one block per (head, row, split)
             else k_dattnL<<<dim3(NKV, ns, DB / 4), 128, 0, st>>>(da);   // [ink-dr-attn-l]
             k_dcomb<<<dim3(NQ, DB), 128, 0, st>>>(DPM, DPL, DPA, ns, DAO);
+            }
             gemm_b(d.Wo, H, QD, DAO, DB, Dh, H, 1.f);
             }
             k_rmsnorm<<<DB, 256, 0, st>>>(A_rmsnorm{Dh, d.pln, DX, nullptr});
@@ -533,8 +539,11 @@
             else {
                 g15(d.Wqkv12, DQKV, DQKVb);
                 k_dqk<<<dim3(R, NQ + NKV), 128, 0, st>>>(q);
-                k_dattnL<<<dim3(NKV, ns, R / 4), 128, 0, st>>>(da);
-                k_dcomb<<<dim3(NQ, R), 128, 0, st>>>(DPM, DPL, DPA, ns, DAO);
+                if (i == 1 && hia_dany) hia_dattn(da, ns, 0, NQ, NKV);
+                else {
+                    k_dattnL<<<dim3(NKV, ns, R / 4), 128, 0, st>>>(da);
+                    k_dcomb<<<dim3(NQ, R), 128, 0, st>>>(DPM, DPL, DPA, ns, DAO);
+                }
                 gemm_b(d.Wo, H, QD, DAO, R, Dh, H, 1.f);
             }
             k_rmsnorm<<<R, 256, 0, st>>>(A_rmsnorm{Dh, d.pln, DX, nullptr});
@@ -587,10 +596,11 @@
         }
         CU(cudaGetLastError());
     }
-    std::map<std::pair<int, int>, cudaGraphExec_t> dgraphR;   // batched drafter blocks by (n, global splits)
+    std::map<std::vector<int>, cudaGraphExec_t> dgraphR;   // batched drafter blocks by (n, global splits; with the index: slots, places, buckets)
     void draft_rows_run(int n, int maxpos) {
         if (bs_dbg && (!tps || sh.rank == 0)) hts(6);
         const int nsg = dns_g(maxpos);
+        for (int z = 0; z < n; z++) hia_dstep(hbd[16 + z], hbd[z], z);
         if (dr_coll()) tp_tick();   // [ink-tp-drv2] a step-counter increment (tag wrap accounting)
         auto launch = [&] {
             dr_block_rows(n, nsg);
@@ -599,7 +609,9 @@
         };
         if (getenv("INK_NOGRAPH") || (dr_coll() && !tpc->push)) launch();   // direct collectives: eager
         else {
-            auto key = std::make_pair(n, nsg);
+            std::vector<int> key = {n, nsg};
+            if (hia_dany)
+                for (const HiaSeg& g : hia_dseg) key.insert(key.end(), {g.sl, sbase[g.sl], g.b});
             auto it = dgraphR.find(key);
             if (it == dgraphR.end()) {
                 cudaGraph_t g;

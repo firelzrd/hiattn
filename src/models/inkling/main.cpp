@@ -92,7 +92,7 @@ int main(int argc, char** argv) {
             else pos.push_back(a);
         }
         auto t0 = clk::now();
-        if (mode == "dtest" || mode == "spec" || mode == "vbench" || mode == "bspec") o.drafter = true;
+        if (mode == "dtest" || mode == "spec" || mode == "vbench" || mode == "bspec" || mode == "gen") o.drafter = true;
         // [ink-steer] checks: QE_STEER / QE_STEER_DIR load the vectors (as the server does); INK_STEER_SCALE=s steers every
         // slot with the default vector (QE_STEER_DEFAULT, or a lone QE_STEER) at scale s; without it the slots run off
         std::vector<qsteer::SteerSpec> sv;
@@ -203,6 +203,114 @@ int main(int argc, char** argv) {
             }
             gj += "}";
             std::ofstream(pos[1] + "/gen.json") << gj;
+        } else if (mode == "gen") {   // gen FILE.bin OUT.txt --n N --sfx CUT --k 0|1: N greedy tokens after the text without its last CUT
+            // tokens, plain (--k 0) or with the drafter as the server runs it
+            if (pos.size() < 2) throw std::runtime_error("gen FILE OUT");
+            std::ifstream in(pos[0], std::ios::binary);
+            int n = 0;
+            in.read((char*)&n, 4);
+            std::vector<int> ids(std::max(n, 0)), b;
+            in.read((char*)ids.data(), ids.size() * 4);
+            if (!in || n <= sfx) throw std::runtime_error("gen: cannot read " + pos[0]);
+            auto t0 = clk::now();
+            e.reset();
+            e.prefill(ids.data(), n - sfx);
+            const double tp = secs(t0);
+            b.push_back(e.argmax());
+            long long steps = 0;
+            size_t warm = 0;
+            double t1 = 0;
+            t0 = clk::now();
+            while ((int)b.size() < nstep) {
+                if (!warm && steps == 32) {   // the first steps capture graphs and build the index
+                    t1 = secs(t0);
+                    warm = b.size();
+                }
+                if (spk == 0) b.push_back(e.step(b.back()));
+                else {
+                    const int sl = 0, a = b.back();
+                    int out[ink::VR], nout = 0;
+                    e.spec_rows(&sl, &a, 1, out, &nout);
+                    b.insert(b.end(), out, out + nout);
+                }
+                steps++;
+            }
+            const double t2 = secs(t0);
+            std::ofstream of(pos[1]);
+            for (int x : b) of << x << "\n";
+            printf("gen %s: depth %d, prefill %.1f s, %s: %.1f tok/s (first 32 steps %.0f ms, then %.3f ms per step, %.2f tokens per step)\n",
+                   pos[0].c_str(), n - sfx, tp, spk ? "drafter" : "plain", (b.size() - warm) / (t2 - t1), 1e3 * t1, 1e3 * (t2 - t1) / (steps - 32),
+                   (double)(b.size() - warm) / (steps - 32));
+            if (spk) printf("  %s\n", e.spec_rows_stats(true).c_str());
+        } else if (mode == "nll") {   // nll FILE.bin OUT.txt [FILE OUT ..] --n TAIL --k ROWS: loss of each text's last TAIL tokens, decoded
+            // with ROWS given tokens per step after a prefill of the rest; text i is in slot i and all of them step together.
+            // FILE: int32 count, then the ids; OUT: position, loss, is the largest
+            const int nf = (int)pos.size() / 2;
+            if (nf < 1 || nf > e.slots()) throw std::runtime_error("nll FILE OUT [FILE OUT ..], a slot for each");
+            const int rows = std::max(1, std::min(spk, ink::VR));
+            struct Text {
+                std::vector<int> ids;
+                FILE* f = nullptr;
+                int s = 0;
+                double sum = 0;
+                long long hits = 0;
+            };
+            std::vector<Text> tx(nf);
+            double tp = 0, td = 0;
+            long long calls = 0;
+            for (int i = 0; i < nf; i++) {
+                std::ifstream in(pos[2 * i], std::ios::binary);
+                int n = 0;
+                in.read((char*)&n, 4);
+                tx[i].ids.resize(std::max(n, 0));
+                in.read((char*)tx[i].ids.data(), tx[i].ids.size() * 4);
+                if (!in || n <= nstep + 1) throw std::runtime_error("nll: cannot read " + pos[2 * i]);
+                tx[i].f = fopen(pos[2 * i + 1].c_str(), "w");
+                if (!tx[i].f) throw std::runtime_error("cannot write " + pos[2 * i + 1]);
+                tx[i].s = n - nstep;
+                auto t0 = clk::now();
+                e.select(i);
+                e.reset();
+                e.prefill(tx[i].ids.data(), tx[i].s);
+                tp += secs(t0);
+            }
+            std::vector<float> lg(ink::V);
+            while (true) {
+                std::vector<int> sl, nr, tk, acc(nf), arg((size_t)nf * ink::VR);
+                for (int i = 0; i < nf; i++) {
+                    const int r = std::min(rows, (int)tx[i].ids.size() - 1 - tx[i].s);
+                    if (r < 1) continue;
+                    sl.push_back(i);
+                    nr.push_back(r);
+                    tk.insert(tk.end(), tx[i].ids.begin() + tx[i].s, tx[i].ids.begin() + tx[i].s + r);
+                }
+                if (sl.empty()) break;
+                auto t0 = clk::now();
+                if (nf == 1 && rows == 1) e.step(tk[0]);
+                else e.step_rows_k(sl.data(), nr.data(), tk.data(), (int)sl.size(), arg.data(), acc.data());
+                td += secs(t0);
+                calls++;
+                for (size_t z = 0, r0 = 0; z < sl.size(); r0 += nr[z++]) {
+                    Text& t = tx[sl[z]];
+                    for (int j = 0; j <= acc[z]; j++) {
+                        e.row_logits((int)r0 + j, lg.data());
+                        const float m = *std::max_element(lg.begin(), lg.end());
+                        double q = 0;
+                        for (float x : lg) q += exp((double)x - m);
+                        const int y = t.ids[t.s + j + 1];
+                        const double l = log(q) + m - lg[y];
+                        fprintf(t.f, "%d %.6f %d\n", t.s + j, l, lg[y] == m);
+                        t.sum += l;
+                        t.hits += lg[y] == m;
+                    }
+                    t.s += acc[z] + 1;
+                }
+            }
+            for (int i = 0; i < nf; i++) {
+                fclose(tx[i].f);
+                printf("nll %s: %d tokens, prefill %.1f s, %d rows, %lld steps %.3f ms each; loss %.5f, top-1 %.4f\n", pos[2 * i].c_str(),
+                       (int)tx[i].ids.size(), tp, rows, calls, 1e3 * td / calls, tx[i].sum / (nstep - 1), (double)tx[i].hits / (nstep - 1));
+            }
         } else if (mode == "dtest") {   // drafter vs the CPU reference: IN.json [{name, ids, anchors}] -> OUT.json drafts
             if (pos.size() < 2) throw std::runtime_error("dtest IN.json OUT.json");
             std::ifstream in(pos[0]);

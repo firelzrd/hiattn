@@ -10,7 +10,9 @@
     size_t ctx_tok_bytes(bool dr) const {
         int nfull = 0;
         for (int a = 0; a < NAPP; a++) nfull += L[a < NL ? a : LOOP0 + (a - NL) % (LOOP1 - LOOP0)].full ? 1 : 0;
-        size_t b = (size_t)nfull * 2 * nkvA() * HD * 2;
+        size_t b = hia_ram_want() ? (size_t)nfull * nkvA() * 5 : (size_t)nfull * 2 * nkvA() * HD * 2;   // [hia] K / V in RAM: the pool's maps
+        if (hia_want()) b += ((size_t)nfull * nkvA() * (ha_subs() * 136 + 512) + HA_CHUNK - 1) / HA_CHUNK;   // the index
+        if (dr && hia_want()) b += ((size_t)nkvA() * (ha_subs() * 136 + 512) + HA_CHUNK - 1) / HA_CHUNK;
         if (dr) b += 2 * (size_t)NKV * (HD + 4) + (getenv("INK_DR_TEST") ? (size_t)H * 2 + 4 * (size_t)NKV * (HD + 4) : 0);
         return b;
     }
@@ -25,6 +27,7 @@
             const bool sp = sh.N > 1 && drs_on && !(getenv("INK_DR_EXACT") && atoi(getenv("INK_DR_EXACT"))) && ab != 52 && ab != 70;
             b += sp ? (size_t)(std::min(drc1() * MKC_CH, V) - drc0() * MKC_CH) * (H + 1) : (size_t)V * H + V;
         }
+        if (hia_want()) b += hia_fixed_bytes();
         return b;
     }
     // [ink-tp-dec1] memory fit of a rank, then the smallest pool / context of all ranks for every rank; ranks sharing a
@@ -141,7 +144,7 @@
                 const bool dr = pass == 0;
                 int c = 0;
                 for (S = S1;;) {
-                    const int want = (int)std::min<long long>((long long)S * o.max_ctx, 1 << 30);
+                    const int want = (int)std::min<long long>((long long)S * o.max_ctx, hia_ram_want() ? hia_ram_rows() : 1 << 30);
                     const size_t fx = fixed_bytes(dr) + extra(dr) + (size_t)(S - 1) * ring_b;
                     const size_t m = fr > fx ? (fr - fx) / ctx_tok_bytes(dr) : 0;
                     c = m >= (size_t)want ? want : (int)(m / 1024 * 1024);
@@ -166,6 +169,7 @@
                     if (dr_on && !dr && !floor_hit)
                         fprintf(stderr, "[ink] WARNING: %.2f GB free after the weights: no room for the drafter, drafter OFF (plain decoding)\n", fr / 1e9);
                     dr_on = dr;
+                    hia_extra = extra(dr) + (size_t)(S - 1) * ring_b;
                     POOL = c;
                     o.max_ctx = std::min(o.max_ctx, c);
                     fprintf(stderr, "[ink] server pool: %d slots, %d rows (%.2f GB free after the weights; drafter %s)\n", S, POOL, fr / 1e9, dr ? "on" : "off");
@@ -175,7 +179,13 @@
             S = 1;   // nothing fits: the policy below says why
         }
         // [ink-srv-pool] c = rows of the pool (all slots); one slot's context max_ctx <= the pool
-        const int reqp = POOL = o.pool > 0 ? o.pool : S * o.max_ctx;
+        int reqp = o.pool > 0 ? o.pool : (int)std::min<long long>((long long)S * o.max_ctx, INT_MAX / 2);
+        if (hia_ram_want() && reqp > hia_ram_rows()) {
+            reqp = hia_ram_rows();
+            o.max_ctx = std::min(o.max_ctx, reqp);
+            fprintf(stderr, "[ink] K / V in RAM: the pool is limited to %d rows\n", reqp);
+        }
+        POOL = reqp;
         auto need = [&](int c, bool dr) { return fixed_bytes(dr) + extra(dr) + (size_t)(S - 1) * ring_b + (size_t)c * ctx_tok_bytes(dr); };
         auto fit = [&](bool dr) -> int {
             const size_t fx = fixed_bytes(dr) + extra(dr) + (size_t)(S - 1) * ring_b;
@@ -184,6 +194,7 @@
             return c >= (size_t)reqp ? reqp : (int)(c / 1024 * 1024);   // review r4 L: cap before rounding
         };
         const int req = reqp;
+        hia_extra = extra(dr_on) + (size_t)(S - 1) * ring_b;
         if (need(req, dr_on) <= fr) return;
         const int cd = dr_on ? fit(true) : 0, cp = fit(false);
         if (dr_on && cp >= req) {
@@ -209,6 +220,9 @@
     void alloc_state() {
         // [dyn-slots-r4] INK_SLOT_LAZY=2 outside the server's fit (ink_run tests): the same VMM ranges, every slot backed
         // (the reserve rounded up to whole chunks per KV-head region)
+        if (hia_ram_want()) {   // whole pages per head
+            POOL = (POOL + HIA_PGR - 1) / HIA_PGR * HIA_PGR;
+        }
         if (!lazy && o.pool_auto <= 0 && lazy_forced() && lazy_possible()) {
             lazy = true;
             POOL = (POOL + lz_pg - 1) / lz_pg * lz_pg;
@@ -247,6 +261,7 @@
             CU(cudaMemset(ftail, 0, MROW * 8));
             CU(cudaEventCreateWithFlags(&fev, cudaEventDisableTiming));
         }
+        if (hia_ram_want()) hia_ram_alloc();
         for (int a = 0; a < NAPP; a++) {
             const int l = a < NL ? a : LOOP0 + (a - NL) % (LOOP1 - LOOP0);
             AppState& s = A[a];
@@ -254,7 +269,14 @@
             s.cap = s.ring ? RING : POOL;
             // rings [slot][KV head][RING][HD]; full layers one pool [KV head][POOL][HD] ([ink-srv-pool])
             const size_t kvb = std::max<size_t>((s.ring ? (size_t)S : 1) * nkvA() * s.cap * HD * 2, 256);
-            if (lazy) {   // [dyn-slots-r4] reserved only; mapped below (chunks are zeroed when mapped)
+            if (hia_ram && !s.ring) {   // addresses only: hia_ensure maps the pages
+                for (int kv = 0; kv < 2; kv++) {
+                    qe_vmm::Range R;
+                    ICHECK(R.reserve(dev, kvb, HIA_PGB, "inkling K / V"), "VMM reserve of %zu bytes failed", kvb);
+                    (kv ? s.V0 : s.K0) = (bf16*)R.base;
+                    hia_rg[kv].push_back(std::move(R));
+                }
+            } else if (lazy) {   // [dyn-slots-r4] reserved only; mapped below (chunks are zeroed when mapped)
                 for (int kv = 0; kv < 2; kv++) {
                     qe_vmm::Range R;
                     ICHECK(R.reserve(dev, kvb, lz_gran, s.ring ? "inkling ring buffer" : "inkling pool"), "VMM reserve of %zu bytes failed", kvb);
@@ -482,6 +504,7 @@
                 }
             }
         }
+        hia_alloc();
         sko_upload();
         fprintf(stderr, "[ink] device total %.2f GB (max_ctx %d, pool %d rows, %d slots)\n", dev_bytes / 1e9, o.max_ctx, POOL, S);
     }

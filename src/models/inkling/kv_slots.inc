@@ -34,11 +34,14 @@
                "bind slot %d base %d pos %d lim %d (pool %d)", sl, base, p, lim, POOL);
         // [dyn-slots-r45fix] (review L1) lazy: an interval in rows that are not mapped would fault on its first read
         ICHECK(!lazy || (long long)base + lim <= lz_live, "bind slot %d base %d lim %d past the mapped pool rows %d", sl, base, lim, lz_live);
-        const bool moved = sbase[sl] != base;
+        const int base0 = sbase[sl], lim0 = slim[sl];
+        const bool moved = base0 != base;
         sbase[sl] = base;
         slim[sl] = lim;
         if (sl == cur) pos = p;
         else spos[sl] = p;
+        if (moved) hia_touch(sl, 0, true);
+        hia_rebind(sl, base0, lim0, p);
         if (moved) {
             sko_upload();
             if (sl == cur) views_changed();
@@ -47,8 +50,19 @@
     // [dyn-slots-r4] a strided copy over the pool parts: with lazy ring sets the head regions' unmapped tails lie between the
     // rows (a 2-D copy's extent spans them: invalid argument), so one 1-D copy per head row block
     void cp2d(void* d, size_t dp, const void* s, size_t sp, size_t w, size_t h, cudaMemcpyKind k) {
-        if (!lazy) {
+        if (!lazy && !hia_ram) {
             CU(cudaMemcpy2DAsync(d, dp, s, sp, w, h, k, st));
+            return;
+        }
+        if (hia_ram) {   // [hia] pages in RAM and in VRAM: a copy stays inside one page on both sides
+            const size_t m = ((size_t)2 << 20) - 1;
+            for (size_t i = 0; i < h; i++)
+                for (size_t x = 0, n; x < w; x += n) {
+                    char* a = (char*)d + i * dp + x;
+                    const char* b = (const char*)s + i * sp + x;
+                    n = std::min(w - x, m + 1 - std::max((uintptr_t)a & m, (uintptr_t)b & m));
+                    CU(cudaMemcpyAsync(a, b, n, k, st));
+                }
             return;
         }
         for (size_t i = 0; i < h; i++) CU(cudaMemcpyAsync((char*)d + i * dp, (const char*)s + i * sp, w, k, st));
@@ -76,10 +90,12 @@
         return b;
     }
     void copy_rows(int src, int dst, int n) {
+        hia_touch_rows(dst, n);
         ring_finalize();
         ICHECK(n >= 0 && src >= 0 && dst >= 0 && src + n <= POOL && dst + n <= POOL && (src + n <= dst || dst + n <= src || n == 0),
                "copy_rows %d -> %d x %d (pool %d)", src, dst, n, POOL);
         if (n == 0 || src == dst) return;
+        hia_copy_to(dst, n);
         pool_parts([&](uint8_t* b, size_t rb, size_t pitch, int nh) {
             cp2d(b + dst * rb, pitch, b + src * rb, pitch, n * rb, nh, cudaMemcpyDeviceToDevice);
         });
@@ -150,7 +166,9 @@
         rows_load_raw(in.data(), per ? in.size() / per : 0, dst, n);
     }
     void rows_load_raw(const unsigned char* inp, size_t m, int dst, int n) {   // [ink-tp-srv] a blob of m rows at inp
+        hia_touch_rows(dst, n);
         ICHECK(n >= 0 && dst >= 0 && dst + n <= POOL, "rows_load %d x %d", dst, n);
+        hia_copy_to(dst, n);
         const size_t per = pool_row_bytes();
         ICHECK((size_t)n <= m, "rows_load: %d rows from a blob of %zu", n, m);
         const int step = per ? (int)std::max<size_t>(1, STG_MAX / per) : n;
@@ -318,7 +336,7 @@
         memcpy(&dr, in.data() + 4, 4);
         ICHECK(p == n && dr == (int)dr_on && n <= slim[cur], "ring_load: blob at %d (drafter %d), asked %d (drafter %d, lim %d)", p, dr, n,
                (int)dr_on, slim[cur]);
-        reset();
+        reset(true);   // with K / V in RAM, a plain reset would free the pages of the rows kept here
         uint8_t* sg = staging(in.size());
         if (sg) memcpy(sg, in.data(), in.size());
         const uint8_t* srcp = sg ? sg : in.data();

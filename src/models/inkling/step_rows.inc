@@ -34,6 +34,7 @@
         }
         nseg_h = n;
         *hpos = rpos_h[0];
+        for (int j = 0; j < n; j++) hia_touch(sl[j], spos[sl[j]]);
         rows_batch = true;
         rows_run(R);
         rows_batch = false;
@@ -65,6 +66,91 @@
     // 2.2x the rows (prose 111 vs 133 tok/s on a fresh server)
     double e_rows_b[8][MROW + 1] = {}, e_dr[9] = {};
     double* e_rows = e_rows_b[0];
+    // [hia-poltab] the row budget prices rows by a fixed table and stops measuring, so the rows of a step do not follow
+    // the timing of the run (with INK_HIA the keys read depend on them, and so would the text). INK_POLTAB=file, or
+    // with INK_HIA by default <cache>/poltab-<model>-<hash of the setup>.txt; INK_POLTAB=0: measured as before.
+    // Fixed are the depth buckets (and drafter slot counts) measured in POLTAB_MIN steps; the others are measured as before
+    // and the table (times and step counts) written again every 64 such steps (rank 0), so the first steps at a new depth
+    // still follow the timing
+    static constexpr long long POLTAB_MIN = 64;
+    std::string poltab;
+    bool poltab_tried = false, fixed_b[8] = {}, fixed_dr[9] = {};
+    long long poltab_n = 0, cnt_b[8] = {}, cnt_dr[9] = {};
+    std::string poltab_default() const {
+        std::string dir;
+        if (const char* d = getenv("QE_DISK_CACHE"); d && *d) dir = d;
+        else if (const char* x = getenv("XDG_CACHE_HOME"); x && *x) dir = std::string(x) + "/qengine";
+        else if (const char* h = getenv("HOME"); h && *h) dir = std::string(h) + "/.cache/qengine";
+        else return "";
+        // the setup the step times depend on: cards, ranks, rows, the index settings
+        std::string key = "v1 ranks " + std::to_string(sh.N) + " mrow " + std::to_string(MROW);
+        int nd = 0;
+        CU(cudaGetDeviceCount(&nd));
+        for (int d = 0; d < nd; d++) {
+            cudaDeviceProp pr;
+            CU(cudaGetDeviceProperties(&pr, d));
+            key += std::string(" ") + pr.name + "/" + std::to_string(pr.multiProcessorCount);
+        }
+        for (char** e = environ; *e; e++)
+            if (!strncmp(*e, "INK_HIA", 7) || !strncmp(*e, "HIATTN_", 7)) key += std::string(" ") + *e;
+        unsigned long long hsh = 1469598103934665603ull;
+        for (unsigned char c : key) hsh = (hsh ^ c) * 1099511628211ull;
+        std::string m = o.model_dir;
+        while (m.size() > 1 && m.back() == '/') m.pop_back();
+        m = m.substr(m.find_last_of('/') == std::string::npos ? 0 : m.find_last_of('/') + 1);
+        char hx[17];
+        snprintf(hx, sizeof hx, "%016llx", hsh);
+        std::error_code ec;
+        std::filesystem::create_directories(dir, ec);
+        return dir + "/poltab-" + m + "-" + hx + ".txt";
+    }
+    void poltab_load() {
+        poltab_tried = true;
+        const char* e = getenv("INK_POLTAB");
+        if (e && (!strcmp(e, "0") || !*e)) return;
+        poltab = e ? e : hia_on ? poltab_default() : "";
+        if (poltab.empty()) return;
+        FILE* f = fopen(poltab.c_str(), "r");
+        if (!f) {
+            if (!tps || sh.rank == 0) fprintf(stderr, "[ink] row budget: measuring, table to %s\n", poltab.c_str());
+            return;
+        }
+        double dr[9], rb[8][MROW + 1];
+        long long cd[9], cb[8];
+        int ok = 0, rows = 0, ver = 0;
+        ok += fscanf(f, "poltab %d %d", &ver, &rows) == 2 && ver == 2 && rows == MROW;
+        for (int i = 0; ok && i < 9; i++) ok = fscanf(f, "%lld", &cd[i]) == 1;
+        for (int i = 0; ok && i < 9; i++) ok = fscanf(f, "%lf", &dr[i]) == 1;
+        for (int b = 0; ok && b < 8; b++) ok = fscanf(f, "%lld", &cb[b]) == 1;
+        for (int b = 0; ok && b < 8; b++)
+            for (int r = 0; ok && r <= MROW; r++) ok = fscanf(f, "%lf", &rb[b][r]) == 1;
+        fclose(f);
+        if (!ok) {   // another build's or a broken table: measured and written again
+            fprintf(stderr, "[ink] row budget: %s is not a table of this build, measuring again\n", poltab.c_str());
+            return;
+        }
+        int nb = 0;   // the times of the buckets not yet fixed are taken too: the measurement goes on from them
+        for (int i = 0; i < 9; i++) e_dr[i] = dr[i], cnt_dr[i] = cd[i], fixed_dr[i] = cd[i] >= POLTAB_MIN;
+        for (int b = 0; b < 8; b++) {
+            std::copy(rb[b], rb[b] + MROW + 1, e_rows_b[b]);
+            cnt_b[b] = cb[b];
+            nb += fixed_b[b] = cb[b] >= POLTAB_MIN;
+        }
+        if (!tps || sh.rank == 0) fprintf(stderr, "[ink] row budget: table %s (%d of 8 depth buckets fixed)\n", poltab.c_str(), nb);
+    }
+    void poltab_save() const {
+        const std::string tmp = poltab + ".tmp";
+        FILE* f = fopen(tmp.c_str(), "w");
+        if (!f) return;
+        fprintf(f, "poltab 2 %d\n", MROW);
+        for (int i = 0; i < 9; i++) fprintf(f, "%lld%c", cnt_dr[i], i < 8 ? ' ' : '\n');
+        for (int i = 0; i < 9; i++) fprintf(f, "%.17g%c", e_dr[i], i < 8 ? ' ' : '\n');
+        for (int b = 0; b < 8; b++) fprintf(f, "%lld%c", cnt_b[b], b < 7 ? ' ' : '\n');
+        for (int b = 0; b < 8; b++)
+            for (int r = 0; r <= MROW; r++) fprintf(f, "%.17g%c", e_rows_b[b][r], r < MROW ? ' ' : '\n');
+        fclose(f);
+        std::rename(tmp.c_str(), poltab.c_str());   // POSIX: replaces the old table in one step
+    }
     static int depth_bucket(int p) {
         int b = 0;
         for (long long x = 4096; b < 7 && p >= x; x *= 2) b++;
@@ -145,6 +231,7 @@
             fprintf(stderr, "[htsdbg] sync->rows_end %.0f ->spec_end %.0f ->outer_ret %.0f ->outer_entry %.0f ->rank_entry %.0f ->dlaunch(prev) %.0f\n", us(g_hts[0], g_hts[1]),
                     us(g_hts[1], g_hts[2]), us(g_hts[2], g_hts[3]), us(g_hts[3], g_hts[4]), us(g_hts[4], tq0), us(g_hts[6], g_hts[5]));
         }
+        if (!poltab_tried) poltab_load();
         if (tps) tp_pol_sync();   // [ink-tp-dec1] the row-budget policy of rank 0
         const auto tq1 = std::chrono::steady_clock::now();
         ICHECK(n >= 1 && n <= std::min(NDS, MROW), "spec_rows: %d slots", n);
@@ -177,8 +264,8 @@
         const auto tq2 = std::chrono::steady_clock::now();
         // [ink-n4-hosthop] no hand-off of rank 0's drafter time: the budget prices the drafter by its EMA before this
         // block (the same on every rank: copied state); 1 ms before the first measurement
-        const double dpol = tp_hh() ? (e_dr[n] > 0 ? e_dr[n] : 1.0) : dms;
-        Impl::ema(e_dr[n], dms, 0.2);
+        const double dpol = tp_hh() || fixed_dr[n] ? (e_dr[n] > 0 ? e_dr[n] : 1.0) : dms;
+        if (!fixed_dr[n]) Impl::ema(e_dr[n], dms, 0.2), cnt_dr[n]++;
         bs_dms += dms;
         bs_dr++;
         std::vector<int> k(n, 0);   // drafts per slot
@@ -234,7 +321,9 @@
         bs_tv = tv;
         step_rows_k(sl, nr.data(), toks.data(), n, arg.data(), acc.data());
         const double vms = 1e3 * std::chrono::duration<double>(std::chrono::steady_clock::now() - tv).count();
-        if (!rr_cold) Impl::ema(e_rows[R], vms, 0.2);   // [ink-tp-vseen] steady-state times only
+        const bool fixed = fixed_b[depth_bucket(maxpos)];
+        if (!rr_cold && !fixed) Impl::ema(e_rows[R], vms, 0.2), cnt_b[depth_bucket(maxpos)]++;   // [ink-tp-vseen] steady-state times only
+        if (!poltab.empty() && !(fixed && fixed_dr[n]) && (!tps || sh.rank == 0) && ++poltab_n % 64 == 0) poltab_save();
         if (bs_dbg && (!tps || sh.rank == 0)) {
             auto us = [](auto a, auto b) { return 1e6 * std::chrono::duration<double>(b - a).count(); };
             fprintf(stderr, "[bsdbg] R %d pol %.0f draft %.0f bcast+pol %.0f verify %.0f us cold %d\n", R, us(tq0, tq1), dms * 1e3,

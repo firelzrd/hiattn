@@ -46,6 +46,7 @@ int pf_choose_chunk() {
     fr = std::min(fr, own);
     size_t fixed = (size_t)160 << 20;   // measured ~70 MB allocated after this point + graph / context headroom   // fixed buffers after this point (attention partials, head rows, workspace) + headroom
     fixed += batch_row_bytes() + srv_graph_room() + pf2_bytes();   // review tp2 M3   // [ink-srv-merge] the MROW-row buffers of the batch build, row-step graphs
+    fixed += hia_later_bytes();
     if (dr_on) {   // drafter K / V: E4M3 + fp32 scale per (head, slot) ([ink-dr-fp8]), slots as dr_alloc (review2 L4)
         size_t slots = 0;
         // [ink-srv-merge] every sequence slot has its drafter caches; [ink-srv-capi] the global layer's is one pool for
@@ -150,6 +151,8 @@ void pf_alloc(int C) {
     CU(cudaFuncSetAttribute(pf::k_xg<1, 2, 0, 8>, cudaFuncAttributeMaxDynamicSharedMemorySize, pf::xg_smem<1, 2>(H)));
     CU(cudaFuncSetAttribute(pf::k_xg<1, 2, 1, 8>, cudaFuncAttributeMaxDynamicSharedMemorySize, pf::xg_smem<1, 2>(I)));
     CU(cudaFuncSetAttribute(pf::k_pattn<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, pf::PA_SMEM));
+    CU(cudaFuncSetAttribute(pf::k_pattn<false, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, pf::PA_SMEM));
+    CU(cudaFuncSetAttribute(pf::k_pattn<false, true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, pf::PA_SMEM));
     CU(cudaFuncSetAttribute(pf::k_pattn<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, pf::PA_SMEM));
     CU(cudaFuncSetAttribute(pf::k_pattn<false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, pf::PA_SMEM));
     CU(cudaFuncSetAttribute(pf::k_pattn<true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, pf::PA_SMEM));
@@ -239,13 +242,14 @@ void pf_conv_out(const Layer& y, const AppState& s, int T, float* hout) {
 // prefill attention of T rows at positions pos.. (K / V of the rows already in the cache)
 void pf_attn(const Layer& y, const AppState& s, int l, int T) {
     const bool sg = pf_stage(s);
+    if (nkvA() && hia_pattn(y, s, l, T)) return;
     if (s.ring && (s.cap & (s.cap - 1))) throw std::runtime_error("k_pattn: ring capacity must be a power of two");   // [ink-pf-attn-ld] slot mask
     const pf::A_pattn a{Qf, Rf, Sf, P, pcP(T, y) ? y.NPr : y.NP, pProjT[l], s.K, s.V, s.cap, s.ring, !y.full, pos, T, AO, pcmp ? pAOf : nullptr,
                         sg ? pKs : nullptr, sg ? pVs : nullptr, ch, pqfuse(y, T) ? y.qs : nullptr, y.rs, y.full, kv0A(),
                         pcP(T, y) ? y.dq : 0, pcP(T, y) ? y.dr : 0, pcP(T, y) ? y.dg : 0, pcP(T, y) ? y.ds : 0};
     if (!nkvA()) return;   // [ink-tp-pf] a TP rank without attention heads
-    if (a.qs) (y.full ? pf::k_pattn<false, true> : pf::k_pattn<true, true>)<<<dim3((T + 63) / 64, nkvA()), 384, pf::PA_SMEM, st>>>(a);
-    else (y.full ? pf::k_pattn<false> : pf::k_pattn<true>)<<<dim3((T + 63) / 64, nkvA()), 384, pf::PA_SMEM, st>>>(a);
+    if (a.qs) (!y.full ? pf::k_pattn<true, true> : hia_ram ? pf::k_pattn<false, true, true> : pf::k_pattn<false, true>)<<<dim3((T + 63) / 64, nkvA()), 384, pf::PA_SMEM, st>>>(a);
+    else (!y.full ? pf::k_pattn<true> : hia_ram ? pf::k_pattn<false, false, true> : pf::k_pattn<false>)<<<dim3((T + 63) / 64, nkvA()), 384, pf::PA_SMEM, st>>>(a);
     static const bool qchk = getenv("INK_QFUSE_CHK") != nullptr;   // review3 L2: fused vs k_qpost + plain kernel, bitwise
     if (qchk && a.qs) {
         static bf16* ao2 = nullptr;
@@ -374,6 +378,7 @@ void pf_last_row() {   // the last forward's last row -> row 0 of FIN / FINB (ar
     }
 }
 int pf_save() {
+    if (hia_ram) return 0;
     pf_last_row();
     size_t n = 0;
     pf_state_ranges(pos, [&](uint8_t*, size_t b) { n += b; });
@@ -442,6 +447,7 @@ void pf_warm() {
     cut = 0;
     CU(cudaStreamSynchronize(st));
     for (int a = 0; a < NAPP; a++) {   // review L6: defined (zero) cache contents again, as after alloc_state
+        if (hia_ram && !A[a].ring) continue;
         CU(cudaMemsetAsync(A[a].K, 0, (size_t)NKV * A[a].cap * HD * 2, st));
         CU(cudaMemsetAsync(A[a].V, 0, (size_t)NKV * A[a].cap * HD * 2, st));
     }

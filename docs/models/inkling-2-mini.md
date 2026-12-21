@@ -130,6 +130,30 @@ After every finished reply Inkling-2-Mini copies the idle conversation to host R
 = off-switch). A 109K-token conversation then comes back in about 0.3 s instead of a 12.7 s prefill, and a new long
 prompt that needs its room does not wait for the copy.
 
+## Long contexts: indexed attention (HIA)
+
+`INK_HIA=1` turns on HIA (Hierarchical Indexed Attention, [paper and llama.cpp version](https://github.com/firelzrd/hiattn)) on
+the 8 full-attention applications and the drafter's global layer. Each token reads only the parts of the K/V cache
+that an index of summaries picks, and summaries stand in for the rest in the same softmax. It is off by default; without
+it the output and speed are those of QEngine.
+
+- The load takes about 5 s longer: steps and prompts are timed with and without the index, and the index is used from
+  the depth where it is faster (`INK_HIA_MIN`, `INK_HIA_PPMIN` set it by hand).
+- The rows of a verify step share one choice. With the drafter, the rows of a step come from a table of step times
+  (`INK_POLTAB`, kept in `~/.cache/qengine`), so the same input gives the same text once its depth is in the table.
+- `INK_HIA_RAM=1` moves the older K/V to host RAM when VRAM runs out, for contexts that do not fit otherwise
+  (1.04M tokens on 2 cards, 4.8 GB of K/V in VRAM and 12.4 GB in RAM per card).
+- Settings: the `INK_HIA*` and `HIATTN_*` rows of [advanced settings](../advanced.md).
+
+Measured on 2 x RTX 3090 (one conversation, decode tok/s with / without drafts, two runs each):
+
+| context | QEngine | with HIA | prompt time | codes found (of 40) |
+|---|---:|---:|---:|---|
+| 250K | 137.7 / 93.0 | 241.5 / 155.1 | 38-40 s -> 29.5 s | 40 / 40 |
+| 520K | 105.0 / 59.1 | 295.6 / 150.0 | 123.6 s -> 65.0 s | 40 / 40 |
+
+Four conversations of about 125K: 220 -> 316 tok/s in total with drafts.
+
 ## Docker
 
 - Inkling-2-Mini: mount the model directory with `dense8.safetensors` and `mtp_qe.safetensors` in it, e.g.

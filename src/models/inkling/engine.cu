@@ -34,8 +34,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <map>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -56,6 +58,15 @@ __attribute__((visibility("hidden"))) void qe_fatal_cuda(int err, const char* fi
     throw std::runtime_error(b);
 }
 __attribute__((visibility("hidden"))) void qe_fatal_check() { throw std::runtime_error("inkling: VMM range check failed"); }
+
+// indexed attention (INK_HIA=1): the engine-independent part, with 3 query heads per key head
+#define HA_OPEN_ROOM 1024
+#include "../../common/kernels/hiattn/core.cuh"
+namespace ha3 {
+#define HA_Q 3
+#include "../../common/kernels/hiattn/shape.cuh"
+#undef HA_Q
+}
 
 namespace ink {
 static std::chrono::steady_clock::time_point g_hts[8];   // [ink-n4-hosthop] INK_BSDBG host timestamps (rank 0)
@@ -117,6 +128,7 @@ typedef __nv_bfloat16 bf16;
 #include "kernels/attention_tb.cuh"
 #include "kernels/attention_tc3.cuh"
 #include "kernels/attention_tb3.cuh"
+#include "kernels/attention_hia.cuh"
 
 #include "state.cuh"
 struct Engine::Impl {
@@ -150,6 +162,7 @@ struct Engine::Impl {
 #include "load.inc"
 #include "memory.inc"
 #include "drafter.inc"
+#include "attention_hia.inc"
 #include "step_ops.inc"
 #include "step_layer.inc"
 #include "step_verify.inc"

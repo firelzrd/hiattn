@@ -419,7 +419,9 @@ __device__ __forceinline__ void ldm4t(uint32_t& r0, uint32_t& r1, uint32_t& r2, 
     const unsigned a = (unsigned)__cvta_generic_to_shared(p);
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];" : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(a));
 }
-template <bool LOC, bool QF = false>   // [ink-pf-attn-tmpl] LOC: sliding layer (window, ring + staging rows); global layers compile without them; QF: [ink-pf-qfuse]
+// BAR: plain barriers between the tiles, for K / V in RAM (INK_HIA_RAM): with loads that slow the mbarrier form gave
+// wrong rows on one of two cards (147 of 3,730 launches; this form 0)
+template <bool LOC, bool QF = false, bool BAR = false>   // [ink-pf-attn-tmpl] LOC: sliding layer (window, ring + staging rows); global layers compile without them; QF: [ink-pf-qfuse]
 __global__ void __launch_bounds__(384, 1) k_pattn(const __grid_constant__ A_pattn a) {
     extern __shared__ __align__(16) uint8_t pasm[];
     __half* kvs = (__half*)pasm;   // [buf][K|V][PA_KT][PA_LD]
@@ -573,7 +575,7 @@ __global__ void __launch_bounds__(384, 1) k_pattn(const __grid_constant__ A_patt
 #if PA_PIPE
         const int K0 = kbeg + it * PA_KT;
         if (it + 2 < ntile) gload(it + 2);
-        if (it >= 2) {   // tiles >= 2 arrive on full[]
+        if (!BAR && it >= 2) {   // tiles >= 2 arrive on full[]
             mb_wait(&fullb[buf], (fph >> buf) & 1);
             fph ^= 1 << buf;
         }
@@ -705,16 +707,17 @@ __global__ void __launch_bounds__(384, 1) k_pattn(const __grid_constant__ A_patt
         }
 #if PA_PIPE
         __syncwarp();   // review2 L7: lane 0 arrives for the whole warp (barrier count 12 = warps): the warp's reads / stores first
-        if (lane == 0) mb_arrive(&emptyb[buf]);
+        if (!BAR && lane == 0) mb_arrive(&emptyb[buf]);
         if (it + 2 < ntile) {   // buffer nb last held tile it - 1 (it >= 1)
-            if (it >= 1) {
+            if (!BAR && it >= 1) {
                 mb_wait(&emptyb[nb], (eph >> nb) & 1);
                 eph ^= 1 << nb;
             }
             sstore(nb);
             __syncwarp();
-            if (lane == 0) mb_arrive(&fullb[nb]);
+            if (!BAR && lane == 0) mb_arrive(&fullb[nb]);
         }
+        if (BAR) __syncthreads();   // every warp is done with tile `it` and tile it + 2 is stored
         buf = buf == 2 ? 0 : buf + 1;
         nb = nb == 2 ? 0 : nb + 1;
 #else

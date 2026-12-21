@@ -15,6 +15,7 @@
             memcpy(emb_rows_h + (size_t)t * H, emb_host + (size_t)ids[t] * H, H * 2);
         }
         *hpos = pos;
+        hia_touch(cur, pos);
     }
     // everything on the device for T tokens (graph-capturable for T = 1: no host reads, position from dpos)
     // [ink-tp-pf2] dq non-null: the work is not launched but appended as one step per application (+ a first and a last
@@ -31,6 +32,7 @@
             if (tps && tpc->push && pf_half <= 0) k_tpbegin<<<1, 1, 0, st>>>(tstep);
             CU(cudaMemcpyAsync(dpos, hpos, 4, cudaMemcpyHostToDevice, st));
             if (vR) CU(cudaMemcpyAsync(DRT, HRT, RT_N * 4, cudaMemcpyHostToDevice, st));
+            hia_plan(T);
             if (pf_half <= 0) samp_up();   // [ink-srv-samp] the rows' sampling (filled with the row table / by step()); review tp2 L4
             if (vR && rows_batch) CU(cudaMemcpyAsync(VTOK, HTOK, MROW * 4, cudaMemcpyHostToDevice, st));
             CU(cudaMemcpyAsync(emb_rows_d, emb_rows_h, (size_t)T * H * 2, cudaMemcpyHostToDevice, st));
@@ -199,6 +201,7 @@
         tp_tick();
         samp_row(0, cur);   // [ink-srv-samp]
         prep(&id, 1);
+        const int hb = hia_step(cur, pos, 1);
         hist.push_back(id);
         if (dumping || getenv("INK_NOGRAPH") || (tpc && !tpc->push)) {   // [ink-tp-dec1] direct collectives: host-ordered (eager)
             body(1);
@@ -207,7 +210,7 @@
             return argmax_last(1);
         }
         if (gstep && (cap_ns[0] != attn_splits(1, true) || cap_ns[1] != attn_splits(1, false) || cap_C[0] != tbK(pos, true) ||
-                      cap_C[1] != tbK(pos, false) || cap_filt != filt_rows(1) || cap_stv != steer_now(1))) {   // [ink-steer] steered variant
+                      cap_C[1] != tbK(pos, false) || cap_filt != filt_rows(1) || cap_hia != hb || cap_stv != steer_now(1))) {   // [ink-steer] steered variant
             CU(cudaGraphExecDestroy(gstep));   // a depth bucket changed: recapture
             gstep = nullptr;
         }
@@ -217,6 +220,7 @@
             cap_C[0] = tbK(pos, true);
             cap_C[1] = tbK(pos, false);
             cap_filt = filt_rows(1);
+            cap_hia = hb;
             cap_stv = steer_now(1);
             cudaGraph_t g;
             capturing = true;
