@@ -1,0 +1,82 @@
+--- a/vllm/v1/attention/backends/triton_attn.py
++++ b/vllm/v1/attention/backends/triton_attn.py
+@@ -5,8 +5,12 @@
+ from dataclasses import dataclass, replace
+ from typing import ClassVar
+ 
++import os
++
+ import torch
+ 
++from vllm.v1.attention.ops import gattn
++
+ import vllm.envs as envs
+ from vllm._aiter_ops import rocm_aiter_ops
+ from vllm.config import CUDAGraphMode, VllmConfig
+@@ -56,6 +60,8 @@
+ 
+ # constants
+ MIN_LAUNCH_GRID_SIZE_2D = 128  # Minimum launch grid size of 2D kernel
++GATTN = bool(os.environ.get("VLLM_GATTN_LIB"))
++GATTN_PP = GATTN and os.environ.get("VLLM_GATTN_PP", "1") != "0"
+ NUM_PAR_SOFTMAX_SEGMENTS = 16  # Number of parallel tiled softmax segments
+ 
+ 
+@@ -711,6 +717,57 @@
+ 
+         mm_prefix_range_tensor = attn_metadata.mm_prefix_range_tensor
+ 
++        if (
++            GATTN
++            and self._kv_quant_mode == KVQuantMode.INT8_PER_TOKEN_HEAD
++            and mm_prefix_range_tensor is None
++            and attn_metadata.rswa_prefix_lens is None
++            and output_scale is None
++            and query.dtype == torch.bfloat16
++            and output.dtype == torch.bfloat16
++            and gattn.usable(self, num_actual_tokens, max_seqlen_q, attn_metadata.causal)
++        ):
++            gattn.run(
++                query[:num_actual_tokens],
++                key_cache,
++                value_cache,
++                output[:num_actual_tokens],
++                k_scale_cache,
++                v_scale_cache,
++                block_table,
++                cu_seqlens_q,
++                seqused_k,
++                self.scale,
++                1 + self.sliding_window[0] if self.sliding_window[0] >= 0 else 0,
++            )
++            return output
++        if (
++            GATTN_PP
++            and self._kv_quant_mode == KVQuantMode.INT8_PER_TOKEN_HEAD
++            and mm_prefix_range_tensor is None
++            and attn_metadata.rswa_prefix_lens is None
++            and output_scale is None
++            and query.dtype == torch.bfloat16
++            and output.dtype == torch.bfloat16
++            and gattn.prompt_usable(
++                self, num_actual_tokens, seqused_k.shape[0], attn_metadata.causal
++            )
++        ):
++            gattn.prompt(
++                query[:num_actual_tokens],
++                key_cache,
++                value_cache,
++                output[:num_actual_tokens],
++                k_scale_cache,
++                v_scale_cache,
++                block_table,
++                cu_seqlens_q,
++                max_seqlen_k,
++                self.scale,
++                1 + self.sliding_window[0] if self.sliding_window[0] >= 0 else 0,
++            )
++            return output
++
+         unified_attention(
+             q=query[:num_actual_tokens],
+             k=key_cache,

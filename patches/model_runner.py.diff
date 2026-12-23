@@ -1,0 +1,30 @@
+--- a/vllm/v1/worker/gpu/model_runner.py
++++ b/vllm/v1/worker/gpu/model_runner.py
+@@ -116,6 +116,7 @@
+     init_attn_backend,
+     init_kv_cache,
+ )
++from vllm.v1.attention.ops import hia_gen
+ from vllm.v1.worker.gpu.block_table import BlockTables
+ from vllm.v1.worker.gpu.buffer_utils import set_default_max_concurrency
+ from vllm.v1.worker.gpu.cp_utils import prepare_dcp_local_seq_lens
+@@ -702,6 +703,7 @@
+         self.cp_interleave = self.parallel_config.cp_kv_cache_interleave_size
+         kv_cache_config = deepcopy(kv_cache_config)
+         self.kv_cache_config = kv_cache_config
++        hia_gen.reset(self.device, cells=self.max_model_len)
+         self.extensible_kv_cache: ExtensibleKVCache | None = None
+         if extensible:
+             self.extensible_kv_cache = ExtensibleKVCache(
+@@ -2178,9 +2180,11 @@
+             self.kv_connector.pre_forward(
+                 scheduler_output, input_batch, attn_metadata=attn_metadata
+             )
++            hia_gen.before_step(self, input_batch, dummy_run)
+             model_output = self.cudagraph_manager.run_fullgraph(batch_desc)
+         else:
+             # For piecewise and eager mode, just call model().
++            hia_gen.off()
+             batch_descriptor = BatchDescriptor(
+                 num_tokens=input_batch.num_tokens_after_padding,
+                 num_active_loras=batch_desc.num_active_loras,

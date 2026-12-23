@@ -17,6 +17,11 @@ This repository contains:
 
 3. assets/receipt.png and assets/shapes.png: generated test images, no third-party content.
 
+4. HIA (docs/HIA.md), added in the branch hia-vllm of https://github.com/firelzrd/hiattn: overlay/hia/{gattn.cu,gattn.py,
+   hia.py,hia_gen.py}, bench/hia/, scripts/build_hia.sh and docs/HIA.md, Apache-2.0, Copyright 2026 Masahito Suzuki.
+   overlay/hia/{triton_attn.py,model_runner.py} are files of vLLM (Apache-2.0, "Copyright contributors to the vLLM
+   project") with the changes in patches/triton_attn.py.diff and patches/model_runner.py.diff.
+
 Third-party software and models used but not included:
 
 - vLLM (https://github.com/vllm-project/vllm), Apache-2.0, run from the public image

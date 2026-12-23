@@ -1,0 +1,114 @@
+# HIA for generation, layers with global attention. Every EVERY steps of a request, outside the captured graph, each layer
+# chooses from the queries of the last step: the clusters of 8 cells to read exactly, and the means of all chunks of 64 cells for the
+# rest. They are copied into a table of the request, one of SLOTS per layer. The kernels in the graph read that table and all cells after
+# the last whole block. Requests without a table read everything.
+import ctypes as CT, os, torch
+from vllm.v1.attention.ops import hia
+class SelArgs(CT.Structure):
+    _fields_ = [(n, CT.c_void_p) for n in ("k", "v", "ks", "vs", "table", "mean", "left", "open", "read", "mass", "z", "w", "ctl")] + [("O", CT.c_int)] + \
+               [(n, CT.c_void_p) for n in ("sel", "bias")] + [(n, CT.c_longlong) for n in ("kb", "kslot", "sb", "sslot")] + [(n, CT.c_int) for n in ("bs", "chunks", "R", "rows")]
+_lib = None
+def _call(name, *a):
+    global _lib
+    if _lib is None:
+        _lib = CT.CDLL(os.environ["VLLM_GATTN_LIB"]); P = CT.c_void_p
+        _lib.g_choose_open.argtypes = [P] * 4; _lib.g_choose_read.argtypes = [P] * 3; _lib.g_choose_put.argtypes = [P, CT.c_int, P]
+    assert getattr(_lib, name)(*a, torch.cuda.current_stream().cuda_stream) == 0
+# cells from which it is used (0: never), chunks opened, clusters read, steps between choices
+MIN, OPEN, READ, EVERY = (int(x) for x in os.environ.get("VLLM_HIA_TG", "0,768,4096,8").split(","))
+MOST = int(os.environ.get("VLLM_HIA_TG_MAX", "0"))        # the most clusters and cells there is room for: "0": as READ
+CTL = os.environ.get("VLLM_HIA_TG_CTL")                   # for studies: a file "MIN OPEN READ EVERY" that replaces these while the server runs
+SLOTS = int(os.environ.get("VLLM_HIA_TG_SLOTS", "4"))      # requests that have tables at a time; each takes 10 MB per layer and GPU
+C = 64
+ON = MIN > 0 or CTL is not None
+_ctl = 0
+def control():
+    global _ctl, MIN, OPEN, READ, EVERY
+    t = os.stat(CTL).st_mtime_ns if os.path.exists(CTL) else 0
+    if t and t != _ctl: _ctl = t; MIN, OPEN, READ, EVERY = (int(x) for x in open(CTL).read().split())
+class Layer: pass
+class Slot:                                               # a request that has tables
+    def __init__(self, i): self.i, self.req, self.used = i, None, 0; self.clear()
+    def clear(self): self.age = self.rows = self.lo = 0; self.ready = False
+_layers, _pool, _slots = {}, [], []                       # by the layer's cache; buffers made before any graph
+_ctl_dev, _last, _now, _on = None, [], 0, False           # shared by all layers; requests of the step before in their order; steps; in use
+def reset(device, count=int(os.environ.get("VLLM_HIA_TG_LAYERS", "13")), cells=262144):
+    """Before a KV cache is made: forget the layers of the one before. Memory must not come from the pool of a captured graph."""
+    global _ctl_dev, _last, _on
+    _layers.clear(); _slots[:] = [Slot(i) for i in range(SLOTS)]; _last, _on = [], False
+    if ON and _ctl_dev is None: _ctl_dev = torch.zeros(SLOTS, 4, dtype=torch.int32, device=device)
+    while ON and len(_pool) < count:
+        L = Layer(); L.room = max(MOST, READ); n = L.n = (cells + C - 1) // C + L.room * 8 + 32
+        L.ctl = _ctl_dev; L.sel = torch.zeros(SLOTS, n, 264, dtype=torch.int8, device=device); L.bias = torch.zeros(SLOTS, n, device=device)
+        L.q = torch.zeros(SLOTS, 16, 16, 128, dtype=torch.bfloat16, device=device); L.w = (0.7 ** torch.arange(16, device=device)).repeat_interleave(16); _pool.append(L)
+    for L in _pool: L.whole, L.index, L.ids, L.table = [None] * SLOTS, [None] * SLOTS, None, None
+def layer(k, v, ks, vs, table, lens, scale):              # the pointers for the kernels: called when a graph is captured, or in a step without one
+    if not ON or not _pool: return None
+    L = _layers.get(k.data_ptr())
+    if L is None:
+        if len(_layers) == len(_pool): return None
+        L = _layers[k.data_ptr()] = _pool[len(_layers)]
+    # the graphs read one block table; keep its view with the most sequences. A step without a graph may see fewer, or another table
+    if L.table is None or (torch.cuda.is_current_stream_capturing() and (table.data_ptr() != L.table.data_ptr() or len(table) > len(L.table))): L.table = table
+    L.k, L.v, L.ks, L.vs, L.scale = k, v, ks, vs, scale
+    return L.ctl.data_ptr(), L.sel.data_ptr(), L.bias.data_ptr(), L.q.data_ptr(), SLOTS, L.n
+def off():
+    """For a step that runs without the captured graph: everything is read. The tables stay, the queries it leaves are not used."""
+    global _on, _last
+    if _on: _ctl_dev.zero_(); _on = False
+    _last = []
+def slot_of(req, here):
+    """The slot of a request; else one that is free or whose request has not run for longest."""
+    for S in _slots:
+        if S.req == req: return S
+    free = [S for S in _slots if S.req not in here]
+    if not free: return None
+    S = min(free, key=lambda S: S.used); S.req = req; S.clear()
+    for L in _layers.values(): L.whole[S.i] = None        # another text
+    return S
+def before_step(runner, batch, dummy):
+    """Before a captured graph runs. A request's first step reads everything and leaves its queries; from the second on HIA is used."""
+    global _last, _now, _on
+    if not ON: return
+    if CTL: control()
+    if dummy or MIN <= 0 or batch.has_prefill: return off()
+    ids = list(batch.req_ids); here = set(ids); _now += 1; least = max(MIN, OPEN * C + 4096); rows = [[0] * 4 for _ in range(SLOTS)]; todo = []
+    for s, req in enumerate(ids[:SLOTS]):
+        if int(batch.seq_lens_cpu_upper_bound[s]) < least: continue
+        S = slot_of(req, here)
+        if S is None: continue
+        S.used = _now
+        if (not S.ready or S.age >= EVERY) and req in _last[:SLOTS]: todo.append((s, S))
+        S.age += 1
+    if todo:
+        from vllm.v1.attention.ops import gattn
+        n = runner.req_states.num_computed_tokens.gpu[torch.as_tensor([int(batch.idx_mapping[s]) for s, _ in todo], device=_ctl_dev.device)].tolist()   # waits for the step before
+        for (s, S), cells in zip(todo, n):
+            for L in _layers.values(): S.rows, S.lo = choose(L, cells, gattn.cells, s, S.i, _last.index(S.req))
+            S.ready, S.age = True, 1
+    for s, req in enumerate(ids[:SLOTS]):
+        S = next((S for S in _slots if S.req == req and S.ready), None)
+        if S is not None: rows[s] = [1, S.rows, S.lo, S.i]
+    if _on or any(r[0] for r in rows): _ctl_dev.copy_(torch.tensor(rows, dtype=torch.int32))
+    _on = any(r[0] for r in rows); _last = ids
+def choose(L, cells, expand, seq=0, slot=0, was=0):
+    """For the sequence `seq` of the batch, that was the `was`-th in the last step, from the queries kept of it; `cells` are written for
+    good. expand(L, n, seq): its first n keys and values in bf16. Returns the rows of its table and the first cell after them."""
+    if L.index[slot] is None: L.index[slot] = hia._index.pop(L.k.data_ptr(), None) or hia.Index()       # what its prompt has summed up
+    ix = L.index[slot]; table = L.table[seq]; d = L.k.device; bs = L.k.shape[1]; nb = cells // bs
+    if L.whole[slot] != nb: K, V = expand(L, nb * bs, seq); ix.update(table, L.ks[:, :, 0], K, V, cells); L.whole[slot] = nb
+    nc = nb * bs // C; lo = nc * C; O = min(OPEN, nc); R = min(READ, L.room, O * 8); tail = (cells - lo) // 8 * 8; S = hia.S
+    t = hia._scratch("gen", 256 * max(nc, O * 8, 64), torch.float32, d); m = hia._scratch("gen_mass", max(nc, O * 8), torch.float32, d); qs = (L.q[was].view(256, 128).float() * L.scale).half()
+    k, ks, v, vs, tab = L.k, L.ks, L.v, L.vs, table; at = (k.stride(0), k.stride(1), ks.stride(0), ks.stride(1), bs)
+    if L.ids is None or len(L.ids) < nc + 16: L.ids = torch.arange(nc + 1024, dtype=torch.int32, device=d); L.z = torch.empty(256, device=d); L.left = torch.empty(nc + 1024, device=d); L.junk = torch.zeros(4, dtype=torch.int32, device=d)
+    A = SelArgs(k.data_ptr(), v.data_ptr(), ks.data_ptr(), vs.data_ptr(), tab.data_ptr(), ix.mean.data_ptr(), L.left.data_ptr(), None, None, m.data_ptr(), L.z.data_ptr(), L.w.data_ptr(), L.junk.data_ptr(), O,
+                L.sel[slot].data_ptr(), L.bias[slot].data_ptr(), *at, nc, R, (nc + R * 8 + 31) // 32 * 32)
+    def cache(ids, n, only): return hia.ScanArgs(qs.data_ptr(), None, None, ids, t.data_ptr(), 1, 1, n, C, 8, 0, k.data_ptr(), ks.data_ptr(), tab.data_ptr(), *at, only)
+    M = hia.ScanArgs(qs.data_ptr(), None, ix.cnt.data_ptr(), L.ids.data_ptr(), t.data_ptr(), 1, 1, nc, S, S, 0, ix.sub.data_ptr(), ix.scl.data_ptr(), None, 0, 128, 0, 1)
+    # the tail is scanned after the means have been summed up in z, but their logits are needed again: it gets its own room
+    T = cache(L.ids.data_ptr() + 4 * nc, (tail + C - 1) // C, tail); T.out = hia._scratch("gen_tail", 256 * bs // 8, torch.float32, d).data_ptr()
+    _call("g_choose_open", CT.byref(M), CT.byref(T) if tail else None, CT.byref(A))
+    op = m[:nc].topk(O, sorted=False).indices; oi = op.int(); A.open = op.data_ptr()
+    _call("g_choose_read", CT.byref(cache(oi.data_ptr(), O, 0)), CT.byref(A))
+    rd = m[:O * 8].topk(R, sorted=False).indices; A.read = rd.data_ptr(); _call("g_choose_put", CT.byref(A), lo)
+    return (nc + R * 8 + 31) // 32 * 32, lo

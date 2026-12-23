@@ -22,6 +22,12 @@ Details in section 2.
 Unofficial community recipe. Not affiliated with Meta or the vLLM project. No weights in this repo. Earlier
 llama.cpp recipe for the same model and box: [Muse-Glimmer-1.5-30B-2x-RTX3090](https://github.com/tonyd2wild/Muse-Glimmer-1.5-30B-2x-RTX3090).
 
+## HIA for long contexts (this branch)
+
+This branch adds [HIA](https://github.com/firelzrd/hiattn), a training-free sparse attention: `HIA=1 ./scripts/start.sh`.
+At 1,039k tokens a generation step takes 27.1 ms instead of 67.8, and the prompt is read 2.8 times as fast. Without
+`HIA=1` the server is the one described below. See [docs/HIA.md](docs/HIA.md).
+
 ## Pick your tier
 
 `TIER=<name> ./scripts/start.sh`. A tier only sets defaults: any knob you set yourself (`KV`, `ATTN_BACKEND`, `UTIL`,

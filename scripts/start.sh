@@ -43,6 +43,12 @@
 #   RESTART [no]      docker restart policy (unless-stopped to survive reboots)
 #   TIMEOUT [900]     seconds to wait for /health
 #   DRYRUN [0]        1 = print the resolved docker command and exit (no docker, no GPU checks)
+#   HIA [0]           1 = HIA for long contexts (docs/HIA.md); full = its rewritten attention kernels, but
+#                     reading everything (the baseline HIA is compared with); 0 = as without HIA.
+#                     Needs KV=int8_per_token_head and ATTN_BACKEND=TRITON_ATTN (the fast tier)
+#   HIA_SLOTS [4]     requests that can use HIA while generating at the same time
+#   HIA_CTL []        a directory with the files "tokens" and "prompts", which change the settings of a
+#                     running server (for bench/hia)
 # Passed into the container only when set (glimmer_q4 kernel overrides, for experiments):
 #   GLIMMER_Q4_A8_CFG_SMALL, GLIMMER_Q4_A8_CFG_LARGE, GLIMMER_Q4_A16_CFG_SMALL,
 #   GLIMMER_Q4_A16_CFG_LARGE   tile config "BM,BN,warps,stages" for M <= 128 / M > 128
@@ -69,6 +75,11 @@ case "$TIER" in
   original)    T_KV=auto;                T_ATTN=auto;        T_UTIL=0.92; T_CG="";         T_PATCHES=0 ;;
   *) echo "ERROR: TIER=$TIER (use fast, max-context, prefill or original)"; exit 1 ;;
 esac
+
+HIA="${HIA:-0}"
+case "$HIA" in 0|1|full) ;; *) echo "ERROR: HIA=$HIA (use 0, 1 or full)"; exit 1 ;; esac
+# HIA takes memory that vLLM does not plan for
+if [ "$HIA" = "1" ]; then T_UTIL=0.90; fi
 
 ACT="${ACT:-a8}"
 A8_MIN_M="${A8_MIN_M:-128}"
@@ -139,6 +150,29 @@ if [ "$PATCHES" = "1" ]; then
   )
 fi
 
+HIA_ARGS=()
+if [ "$HIA" != "0" ]; then
+  if [ "$KV" != "int8_per_token_head" ] || [ "$ATTN_BACKEND" != "TRITON_ATTN" ]; then
+    echo "ERROR: HIA needs KV=int8_per_token_head and ATTN_BACKEND=TRITON_ATTN"; exit 1
+  fi
+  HIA_ARGS=(
+    -v "$D/overlay/hia/gattn.py":"$V/v1/attention/ops/gattn.py":ro
+    -v "$D/overlay/hia/hia.py":"$V/v1/attention/ops/hia.py":ro
+    -v "$D/overlay/hia/hia_gen.py":"$V/v1/attention/ops/hia_gen.py":ro
+    -v "$D/overlay/hia/triton_attn.py":"$V/v1/attention/backends/triton_attn.py":ro
+    -v "$D/overlay/hia/model_runner.py":"$V/v1/worker/gpu/model_runner.py":ro
+    -v "$D/cache/hia":/hialib:ro -e VLLM_GATTN_LIB=/hialib/libgattn.so
+  )
+  if [ "$HIA" = "1" ]; then
+    HIA_ARGS+=(-e VLLM_HIA_PP_MIN="${VLLM_HIA_PP_MIN:-24576}" -e VLLM_HIA_PP_READ="${VLLM_HIA_PP_READ:-384,1024}"
+               -e VLLM_HIA_TG="${VLLM_HIA_TG:-61440,768,4096,8}" -e VLLM_HIA_TG_SLOTS="${HIA_SLOTS:-4}")
+    if [ -n "${HIA_CTL:-}" ]; then
+      HIA_ARGS+=(-v "$(cd "$HIA_CTL" && pwd)":/ctl:ro -e VLLM_HIA_TG_CTL=/ctl/tokens -e VLLM_HIA_CTL=/ctl/prompts)
+      ARGS+=(--enable-prompt-tokens-details)      # bench/hia checks that a kept KV cache is found again
+    fi
+  fi
+fi
+
 # NCCL_P2P_LEVEL=NVL: peer-to-peer over NVLink only; without NVLink NCCL falls back to host memory.
 RUN=(
   docker run -d --name "$NAME" --restart "$RESTART"
@@ -154,13 +188,14 @@ RUN=(
   -v "$D/overlay/glimmer_q4-0.1.dist-info":"$P/glimmer_q4-0.1.dist-info":ro
   -v "$D/overlay/muse_glimmer.py":"$V/model_executor/models/muse_glimmer.py":ro
   ${PATCH_MOUNTS[@]+"${PATCH_MOUNTS[@]}"}
+  ${HIA_ARGS[@]+"${HIA_ARGS[@]}"}
   -v "$D/cache/dotcache":/root/.cache
   -v "$D/cache/triton":/root/.triton
   --log-opt max-size=50m --log-opt max-file=3
   "$IMAGE" "${ARGS[@]}"
 )
 
-SUMMARY="TIER=$TIER ACT=$ACT SPEC_K=$SPEC_K KV=$KV ATTN=${ATTN_BACKEND:-auto} UTIL=$UTIL CG=${CG_SIZES:-default} PATCHES=$PATCHES MAXLEN=$MAXLEN EAGER=$EAGER"
+SUMMARY="TIER=$TIER ACT=$ACT SPEC_K=$SPEC_K KV=$KV ATTN=${ATTN_BACKEND:-auto} UTIL=$UTIL CG=${CG_SIZES:-default} PATCHES=$PATCHES MAXLEN=$MAXLEN EAGER=$EAGER HIA=$HIA"
 if [ "$DRYRUN" = "1" ]; then
   echo "# $SUMMARY"
   printf '%q ' "${RUN[@]}"; echo
@@ -175,6 +210,7 @@ for g in "${GPU_LIST[@]}"; do
 done
 
 mkdir -p "$D/cache/dotcache" "$D/cache/triton"
+if [ "$HIA" != "0" ] && [ ! "$D/cache/hia/libgattn.so" -nt "$D/overlay/hia/gattn.cu" ]; then "$D/scripts/build_hia.sh"; fi
 if docker ps -a --format '{{.Names}}' | grep -qx "$NAME"; then docker rm -f "$NAME" >/dev/null; fi
 
 "${RUN[@]}" >/dev/null
