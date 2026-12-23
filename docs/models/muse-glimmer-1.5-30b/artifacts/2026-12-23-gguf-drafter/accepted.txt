@@ -1,0 +1,33 @@
+tools/check_serving.py drafting: drafts accepted of those verified, before | after. All replies equal those without the drafter.
+
+UD-Q4_K_XL
+code, greedy: 264 of 970 | 342 of 754
+code, sampled: 230 of 1247 | 330 of 955
+maths, greedy: 247 of 1140 | 341 of 760
+maths, sampled: 244 of 1164 | 326 of 965
+prose, greedy: 105 of 950 | 217 of 1098
+prose, sampled: 97 of 1038 | 203 of 1272
+held out explanation, greedy: 46 of 242 | 69 of 309
+held out Python, greedy: 55 of 94 | 66 of 73
+held out extraction, greedy: 32 of 209 | 71 of 74
+held out translation, greedy: 17 of 151 | 23 of 233
+reasoning: 244 of 1009 | 338 of 798
+JSON schema: 21 of 200 | 63 of 172
+code beside prose: 263 of 661 | 341 of 623
+prose beside code: 105 of 774 | 216 of 905
+
+UD-IQ4_XS
+code, greedy: 239 of 959 | 342 of 760
+code, sampled: 209 of 1280 | 322 of 996
+maths, greedy: 254 of 1049 | 344 of 739
+maths, sampled: 223 of 1014 | 289 of 898
+prose, greedy: 110 of 931 | 215 of 1106
+prose, sampled: 90 of 1024 | 182 of 1331
+held out explanation, greedy: 35 of 155 | 40 of 200
+held out Python, greedy: 55 of 92 | 66 of 73
+held out extraction, greedy: 29 of 178 | 71 of 75
+held out translation, greedy: 21 of 141 | 24 of 257
+reasoning: 240 of 991 | 333 of 831
+JSON schema: 30 of 181 | 57 of 154
+code beside prose: 239 of 718 | 341 of 618
+prose beside code: 110 of 731 | 211 of 893

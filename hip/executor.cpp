@@ -403,8 +403,7 @@ void Executor::FuseDraft(std::span<const Run> runs, std::uint32_t index,
                         .q_gain = nullptr,
                         .k_gain = w.k_norm,
                         .turns = draft_->turns,
-                        .int4_kv = false,
-                        .interleaved_rope = c.interleaved_rope},
+                        .int4_kv = false},
                        stream_);
       row += run.rows;
     }
