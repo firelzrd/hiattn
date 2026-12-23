@@ -31,6 +31,7 @@ One section per experiment, kept or not. Measurements are on Strix Halo
 | E24 | Prompt lookup speculation (`<gufo/ext/prompt_lookup.hpp>`) before DFlash2 | file-edit +8.0% greedy / +12.3% sampled with drafter (+601% / +551% without); C++ refactor +2.8% / +4.8%; all replies identical | retained |
 | E25 | 32 shared rows and drafts of eight sessions in one pass | four requests at once: INT4 code 81.0 → 98.3, prose 53.1 → 67.7 tok/s; `UD-IQ4_XS` 42.8 → 46.7 and 34.3 → 36.8; more than four no longer fail | retained |
 | E26 | Two-tile GGUF kernels within 192 VGPRs and 32 KB of LDS; the GGUF draft head once for all sessions | `UD-IQ4_XS`: 32 rows 115.5 → 95 ms, a draft for four 36.7 → 26 ms; four requests at once +12% on 0.2.0; one row +0.3 ms | retained |
+| E28 | GGUF drafter: rotary pairs of half-split rows, not interleaved ones | accepted drafts as with INT4; served code +50% (`UD-Q4_K_XL`) and +66% (`UD-IQ4_XS`), prose +24% and +25% | retained |
 
 ## E1: INT8 activations in the drafter
 
@@ -686,3 +687,38 @@ the same Gufo, tok/s of all requests, 0.2.0 → E26. Replies are the same:
 
 INT4 is as in E25. The four prompts, read one after another, take 2 of the 8
 seconds of such a run.
+
+## E28: the GGUF drafter's rotary pairs
+
+December 23, 2026, on the pinned Gufo `6162ae2b`. The target accepted far fewer
+drafts of the GGUF drafter than of the INT4 one: 32 of 209 against 71 of 74 on the
+same extraction prompt.
+
+Both files hold the same drafter. All 9,984,000 groups of codes and the 45
+unquantized tensors are equal; the re-encoded scales differ by up to 0.23% and the
+offsets by up to 0.023 steps. The query and key rows are in the same, half-split
+order too. The loader took them for interleaved, as they are in the target's GGUF,
+so all five layers rotated the wrong pairs of components. Replies were right, as the
+target verifies every draft.
+
+`check_serving.py drafting`, drafts accepted of those verified, greedy
+([output](artifacts/2026-12-23-gguf-drafter/accepted.txt)):
+
+| Reply | `UD-Q4_K_XL` | `UD-IQ4_XS` | INT4 |
+| --- | ---: | ---: | ---: |
+| Code | 264 of 970 → 342 of 754 | 239 of 959 → 342 of 760 | 336 of 829 |
+| Maths | 247 of 1140 → 341 of 760 | 254 of 1049 → 344 of 739 | 339 of 796 |
+| Prose | 105 of 950 → 217 of 1098 | 110 of 931 → 215 of 1106 | 198 of 1255 |
+| Extraction | 32 of 209 → 71 of 74 | 29 of 178 → 71 of 75 | 71 of 74 |
+
+`tools/bench_batch.py`, 128 tokens, tok/s of all requests, mean of two runs per arm,
+ABBA; replies are the same ([output](artifacts/2026-12-23-gguf-drafter/served.txt)):
+
+| At once | `UD-Q4_K_XL` code | `UD-Q4_K_XL` prose | `UD-IQ4_XS` code | `UD-IQ4_XS` prose |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 29.3 → 44.0 | 16.4 → 20.4 | 25.3 → 41.9 | 16.6 → 20.8 |
+| 4 | 57.5 → 79.1 | 42.9 → 51.1 | 55.8 → 71.1 | 38.4 → 52.5 |
+
+`muse_glimmer.drafter` now also drafts with the tiny drafter written as GGUF and
+compares it with the CPU reference on the INT4 one. With the old pairs it fails:
+scores are off by up to 2.28 instead of 0.04.

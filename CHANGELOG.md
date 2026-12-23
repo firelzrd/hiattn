@@ -18,6 +18,10 @@ Notable user-facing changes are recorded here. Versions follow `version` in
 * **tools:** a call the model writes as `bash.bash`, using the tool's name as
   its namespace, reaches the client as `bash`. It was dropped before, which
   ended the turn without a tool call.
+* **gguf:** the GGUF drafter's drafts are accepted as often as the INT4 one's. It
+  rotated its queries and keys wrongly, which made drafts worse but no reply wrong.
+  One request decodes code 50% faster with `UD-Q4_K_XL` and 66% faster with
+  `UD-IQ4_XS`, prose 24% and 25%.
 
 ### Performance
 

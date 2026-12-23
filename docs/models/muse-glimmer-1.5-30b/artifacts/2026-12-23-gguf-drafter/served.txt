@@ -1,0 +1,50 @@
+tools/bench_batch.py --tokens 128 --widths 1 4, DFlash2 GGUF drafter, a fresh server per run, in this order
+
+== UD-Q4_K_XL before
+code, 1 at once: 29.3 tok/s in all
+code, 4 at once: 57.8 tok/s in all
+prose, 1 at once: 16.4 tok/s in all
+prose, 4 at once: 43.0 tok/s in all
+8 of 8 prompts: one reply at every width
+== UD-Q4_K_XL after
+code, 1 at once: 44.0 tok/s in all
+code, 4 at once: 79.3 tok/s in all
+prose, 1 at once: 20.4 tok/s in all
+prose, 4 at once: 51.4 tok/s in all
+8 of 8 prompts: one reply at every width
+== UD-Q4_K_XL after
+code, 1 at once: 44.0 tok/s in all
+code, 4 at once: 78.8 tok/s in all
+prose, 1 at once: 20.4 tok/s in all
+prose, 4 at once: 50.8 tok/s in all
+8 of 8 prompts: one reply at every width
+== UD-Q4_K_XL before
+code, 1 at once: 29.3 tok/s in all
+code, 4 at once: 57.2 tok/s in all
+prose, 1 at once: 16.4 tok/s in all
+prose, 4 at once: 42.8 tok/s in all
+8 of 8 prompts: one reply at every width
+== UD-IQ4_XS before
+code, 1 at once: 25.3 tok/s in all
+code, 4 at once: 55.8 tok/s in all
+prose, 1 at once: 16.6 tok/s in all
+prose, 4 at once: 38.4 tok/s in all
+8 of 8 prompts: one reply at every width
+== UD-IQ4_XS after
+code, 1 at once: 41.9 tok/s in all
+code, 4 at once: 71.1 tok/s in all
+prose, 1 at once: 20.8 tok/s in all
+prose, 4 at once: 52.5 tok/s in all
+8 of 8 prompts: one reply at every width
+== UD-IQ4_XS after
+code, 1 at once: 41.9 tok/s in all
+code, 4 at once: 71.1 tok/s in all
+prose, 1 at once: 20.8 tok/s in all
+prose, 4 at once: 52.4 tok/s in all
+8 of 8 prompts: one reply at every width
+== UD-IQ4_XS before
+code, 1 at once: 25.3 tok/s in all
+code, 4 at once: 55.8 tok/s in all
+prose, 1 at once: 16.6 tok/s in all
+prose, 4 at once: 38.4 tok/s in all
+8 of 8 prompts: one reply at every width

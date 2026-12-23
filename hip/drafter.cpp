@@ -132,8 +132,7 @@ void Drafter::Draft(std::span<const Request> requests) {
                         .q_gain = w.q_norm,
                         .k_gain = w.k_norm,
                         .turns = draft_.turns,
-                        .int4_kv = false,
-                        .interleaved_rope = c.interleaved_rope},
+                        .int4_kv = false},
                        stream_);
       BlockAttention({.q = q,
                       .cache = view,

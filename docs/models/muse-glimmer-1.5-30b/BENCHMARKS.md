@@ -33,6 +33,10 @@ same at every width. [Output](artifacts/2026-12-22-batch/)
 | 4 | 98.2 | 67.7 | 50.0 | 39.0 |
 | 8 | 125.0 | 80.9 | 62.4 | 52.8 |
 
+The `UD-IQ4_XS` columns are from before E28, which fixed the GGUF drafter: one
+request now decodes code at 41.9 tok/s and prose at 20.8, four at 71.1 and 52.5
+(128 tokens each).
+
 ## Text model
 
 `muse_glimmer_gpu_probe`, without drafting:

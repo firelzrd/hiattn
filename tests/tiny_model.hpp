@@ -62,12 +62,13 @@ public:
 
   std::filesystem::path path;
 
-protected:
   struct Tensor {
     std::string name, dtype, shape;
     std::vector<std::uint8_t> bytes;
   };
+  [[nodiscard]] const std::vector<Tensor>& tensors() const { return tensors_; }
 
+protected:
   void Halves(const std::string& name, int rows, int groups,
               std::uint16_t base) {
     std::vector<std::uint8_t> bytes(std::size_t(rows) * groups * 2);

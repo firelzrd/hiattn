@@ -103,6 +103,9 @@ which costs little more than one token does.
 - **Selector:** for each position, the 16 best tokens and a score for each pair
   of neighbors. `WalkLattice` picks a chain through them.
 
+Query and key rows are in half-split rotary order in both the INT4 and the GGUF
+drafter, unlike those of the target's GGUF, which are interleaved (E28).
+
 It was trained with bfloat16 activations. They are rounded to INT8 so that it
 can use the target's kernels, with `fc` split into one matrix per target layer
 (E1).
