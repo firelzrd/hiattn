@@ -9,6 +9,9 @@ Notable user-facing changes are recorded here. Versions follow `version` in
 
 * **serving:** more than four requests decoding together no longer fail with
   "cannot decode a step with a pending token".
+* **tools:** a call the model writes as `bash.bash`, using the tool's name as
+  its namespace, reaches the client as `bash`. It was dropped before, which
+  ended the turn without a tool call.
 
 ### Performance
 

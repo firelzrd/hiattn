@@ -45,7 +45,7 @@ constexpr std::size_t kLayerGroups = 26;
 /// text is literal.
 struct ReplyContext final : ext::TextPromptContext {
   bool in_answer{false};
-  bool tools{false};
+  std::vector<std::string> tools;  ///< The offered tools' names.
   TokenId patch{0};
   std::vector<vision::PlacedImage> images;
   std::vector<std::int32_t> prompt_tokens;
@@ -286,9 +286,11 @@ public:
       reply->patch = image_tokens_.patch;
       reply->Place(std::move(prompt.images));
     }
-    reply->tools = !Tools(request).empty();
+    for (const auto& tool : Tools(request))
+      reply->tools.push_back(tool.name);
     reply->in_answer =
-        ResolveChatOptions(request.reasoning, reply->tools).answer_directly;
+        ResolveChatOptions(request.reasoning, !reply->tools.empty())
+            .answer_directly;
     reply->prompt_tokens.assign(out.tokens.begin(), out.tokens.end());
     out.context = std::move(reply);
     return out;
@@ -667,7 +669,7 @@ private:
     // Without tools only the answer can follow. With them the model chooses,
     // but a second spent thought must lead to an answer, or it could reopen
     // thoughts forever; a grammar already prevents that.
-    const bool answer = !state.reply->tools ||
+    const bool answer = state.reply->tools.empty() ||
                         (budget.closed != 0 && !sampler.config().constraint);
     budget.forced = answer ? close_into_answer_ : close_thought_;
     budget.forced_at = 0;

@@ -47,6 +47,19 @@ std::string UnescapeAttribute(std::string_view text) {
   return out;
 }
 
+/// The tool a call names: NAME for "NAME.NAME" when only NAME is offered.
+std::string_view CalledTool(std::string_view name,
+                            std::span<const std::string> tools) {
+  const std::string_view tool = name.substr(0, name.size() / 2);
+  const auto offered = [&](std::string_view candidate) {
+    return std::ranges::find(tools, candidate) != tools.end();
+  };
+  if (name.size() % 2 == 1 && name[tool.size()] == '.' &&
+      name.substr(tool.size() + 1) == tool && offered(tool) && !offered(name))
+    return tool;
+  return name;
+}
+
 }  // namespace
 
 std::string OutputStream::OpenMessage() {
@@ -108,7 +121,7 @@ std::string OutputStream::Text(std::string_view bytes) {
         return out;
       case Phase::kBetween:
       case Phase::kBody: {
-        if (!tools_) {
+        if (tools_.empty()) {
           body(std::exchange(held_, {}));
           return out;
         }
@@ -150,7 +163,9 @@ std::string OutputStream::Text(std::string_view bytes) {
               UnescapeAttribute(text.substr(from, end - from));
           held_.erase(0, end + kNameClose.size());
           if (invoke) {
-            out += "<tool_call>\n<function=" + name + ">\n";
+            out += "<tool_call>\n<function=";
+            out += CalledTool(name, tools_);
+            out += ">\n";
           } else {
             out += "<parameter=" + name + ">\n";
             phase_ = Phase::kValue;

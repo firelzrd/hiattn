@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <gufo/ext/text.hpp>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 
@@ -25,15 +26,19 @@ inline constexpr std::string_view kThoughtClose = "<|/think|>";
 ///   <atem:parameter name="KEY">VALUE</atem:parameter>\n</atem:invoke>\n
 ///   </atem:function_calls>
 /// in Qwen's syntax, whose parser types the untyped values by the tool's
-/// schema. Anything malformed stays visible as text.
+/// schema. The prompt's examples call tools as NAMESPACE.NAME, and the model
+/// at times writes NAME.NAME for a tool without a namespace. The host would
+/// drop that call, so it comes out as NAME. Anything malformed stays visible as
+/// text.
 class OutputStream {
 public:
   enum class Control : std::uint8_t { kNone, kStart, kMessage, kEnd };
 
   OutputStream() = default;
   /// `in_answer`: the prompt ended inside a message to the user.
-  /// `tools`: calls may occur; otherwise their markup is text.
-  OutputStream(bool in_answer, bool tools)
+  /// `tools`: the names of the offered tools, which must outlive the stream.
+  /// Without any, call markup is text.
+  OutputStream(bool in_answer, std::span<const std::string> tools)
       : phase_(in_answer ? Phase::kBody : Phase::kHeader), tools_(tools) {}
 
   /// The text that becomes certain with the next token, given its bytes.
@@ -57,7 +62,7 @@ private:
   std::string Text(std::string_view bytes);
 
   Phase phase_{Phase::kHeader};
-  bool tools_{false};
+  std::span<const std::string> tools_;
   /// The header follows a generated "<|start|>", so it begins with the role.
   bool role_{false};
   bool wrote_body_{false};

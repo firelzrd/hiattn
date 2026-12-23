@@ -3,6 +3,8 @@
 #include <array>
 #include <gufo/ext/json.hpp>
 #include <memory>
+#include <string>
+#include <vector>
 
 #include "check.hpp"
 
@@ -60,8 +62,9 @@ constexpr std::string_view kQwen =
     "</parameter>\n<parameter=n>\n42\n</parameter>\n</function>\n</tool_call>";
 
 void TestStream() {
-  const OutputStream plain(false, false);
-  const OutputStream tools(false, true);
+  const std::vector<std::string> names{"get", "a.a", "b", "b.b"};
+  const OutputStream plain(false, {});
+  const OutputStream tools(false, names);
   const std::string call(kCall);
   const std::string qwen(kQwen);
   Expect(plain, " to=user<|message|>Hi <b>", "Hi <b>");
@@ -73,9 +76,9 @@ void TestStream() {
   Expect(plain, "{\"a\": 1}", "{\"a\": 1}");
   Expect(plain, " to=self<|message|>x<|eom|><|start|>assistant{}",
          "<|think|>x<|/think|>{}");
-  Expect(OutputStream(true, false), "direct to=x", "direct to=x");
+  Expect(OutputStream(true, {}), "direct to=x", "direct to=x");
   // Without tools, call markup is part of an answer about it.
-  Expect(OutputStream(true, false), "<atem:function_calls>",
+  Expect(OutputStream(true, {}), "<atem:function_calls>",
          "<atem:function_calls>");
   Expect(tools, call, qwen);
   Expect(tools,
@@ -89,6 +92,26 @@ void TestStream() {
          "A\n\nB");
   Expect(tools, " to=x<|message|>no call <atem:fun", "no call <atem:fun");
   Expect(tools, " to=x<|message|><atem:function_calls>\noops", "oops");
+  // A tool used as its own namespace is that tool, unless the name is offered.
+  const auto named = [](std::string_view name) {
+    return " to=x<|message|><atem:function_calls>\n<atem:invoke name=\"" +
+           std::string(name) + "\">\n</atem:invoke>\n</atem:function_calls>";
+  };
+  constexpr std::pair<std::string_view, std::string_view> kNames[] = {
+      {"get.get", "get"},
+      {"a.a", "a.a"},
+      {"a.a.a.a", "a.a"},
+      {"b.b", "b.b"},
+      {"other.get", "other.get"},
+      {"get.other", "get.other"},
+      {"getget", "getget"},
+      {"x.x", "x.x"},
+      {".", "."}};
+  for (const auto& [written, called] : kNames) {
+    Expect(tools, named(written),
+           "<tool_call>\n<function=" + std::string(called) +
+               ">\n</function>\n</tool_call>");
+  }
 }
 
 /// Whether the grammar accepts `text`, and whether it may end there.
