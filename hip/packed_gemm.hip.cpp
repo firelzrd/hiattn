@@ -79,15 +79,17 @@ __launch_bounds__(kBlock) __global__
       x + std::size_t(act_row) * (cols / 16) + tid % kActChunks;
   uint4 code;
   uint4 act;
-  float2 scale;
+  // Converted when stored: doing it here would wait for the loads.
+  std::uint16_t scale_bits = 0;
+  std::uint16_t offset_bits = 0;
   float sum;
   const auto fetch_stage = [&](int g, int s) {
     code = w.codes[(std::size_t(g) * w.tall + code_row) * kStages + s];
     act = act_base[(g * kStages + s) * kActChunks];
   };
   const auto fetch_group = [&](int g) {
-    scale.x = Half(w.scale[g * w.tall + code_row]);
-    scale.y = scale.x * Half(w.offset[g * w.tall + code_row]);
+    scale_bits = w.scale[g * w.tall + code_row];
+    offset_bits = w.offset[g * w.tall + code_row];
     sum = x_sums[std::size_t(sum_row) * groups + g];
   };
   const auto commit_stage = [&](int s) {
@@ -96,8 +98,9 @@ __launch_bounds__(kBlock) __global__
     s_acts[s & 1][tid / kActChunks][tid % kActChunks] = act;
   };
   const auto commit_group = [&](int g) {
+    const float scale = Half(scale_bits);
     if (tid < kRows)
-      s_scale[g & 1][tid] = scale;
+      s_scale[g & 1][tid] = make_float2(scale, scale * Half(offset_bits));
     if (tid < kTokens)
       s_sum[g & 1][tid] = sum;
   };

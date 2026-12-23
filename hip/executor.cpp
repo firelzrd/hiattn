@@ -264,7 +264,8 @@ void Executor::LayerGguf(std::span<const Run> runs, std::uint32_t index,
   AddNormQuantize(norm, stream_);
   ProjectGgml({{w.gffn_gate, gate_}, {w.gffn_up, up_}}, xn_, rows, stream_,
               &q8_act_);
-  SwiGluQ8(gate_, up_, gate_, q8_act_, rows, c.ffn_size, stream_);
+  SwiGluQ8(gate_, up_, ReadsQ8(w.gffn_down.kind) ? nullptr : gate_, q8_act_,
+           rows, c.ffn_size, stream_);
   ProjectGgml(w.gffn_down, gate_, hidden_, rows, stream_, &q8_act_);
   norm.add_gain = w.post_ffn_norm;
   norm.gain = index + 1 < c.num_layers ? model_.layers[index + 1].attn_norm

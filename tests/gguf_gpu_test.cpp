@@ -103,6 +103,18 @@ std::vector<std::uint8_t> RandomMatrix(GgmlType type, std::uint32_t rows,
   return bytes;
 }
 
+/// Gives the 8 sub-blocks of each Q4_K block the same scale and minimum.
+void MakeUniform(std::vector<std::uint8_t>* blocks, std::mt19937& random) {
+  for (std::size_t at = 0; at < blocks->size(); at += 144) {
+    const std::uint32_t scale = random() % 63 + 1;
+    const std::uint32_t min = random() % 63 + 1;
+    std::uint8_t* const header = blocks->data() + at + 4;
+    std::memset(header, int(scale | scale >> 4U << 6U), 4);
+    std::memset(header + 4, int(min | min >> 4U << 6U), 4);
+    std::memset(header + 8, int((scale & 15U) | (min & 15U) << 4U), 4);
+  }
+}
+
 void TestProjections() {
   constexpr std::uint32_t kRows = 19;
   constexpr std::uint32_t kCols = 512;
@@ -123,8 +135,25 @@ void TestProjections() {
   hipStream_t stream = nullptr;
   HipCheck(hipStreamCreate(&stream));
 
-  for (const GgmlType type : kTypes) {
-    const auto w_host = RandomMatrix(type, kRows, kCols, random);
+  // Every format, then Q4_K with one scale and minimum per block.
+  for (std::size_t test = 0; test <= kTypes.size(); ++test) {
+    const bool uniform = test == kTypes.size();
+    const GgmlType type = uniform ? GgmlType::kQ4_K : kTypes[test];
+    auto w_host = RandomMatrix(type, kRows, kCols, random);
+    if (type == GgmlType::kQ4_K) {
+      constexpr std::size_t kUnits = kCols / 256;
+      CHECK(!rocm::UniformQ4K(w_host.data(), kRows, kUnits));
+      if (uniform) {
+        MakeUniform(&w_host, random);
+        CHECK(rocm::UniformQ4K(w_host.data(), kRows, kUnits));
+        // One different sub-block is enough to tell.
+        for (std::size_t field = 4; field < 16; ++field) {
+          auto other = w_host;
+          other[other.size() - 144 + field] ^= 0x10U;
+          CHECK(!rocm::UniformQ4K(other.data(), kRows, kUnits));
+        }
+      }
+    }
     const std::size_t row_bytes = gufo::core::EncodedSizeBytes(type, kCols);
     const std::size_t unit_bytes = rocm::GgmlRowBytes(ToKind(type), 256);
     CHECK(row_bytes == rocm::GgmlRowBytes(ToKind(type), kCols));
@@ -134,12 +163,19 @@ void TestProjections() {
     if (split_hdr) {
       constexpr std::size_t kHdr = 16;
       const std::size_t payload_bytes = unit_bytes - kHdr;
+      const std::size_t meta_bytes = uniform ? 2 * sizeof(float) : kHdr;
       const std::size_t units = kCols / 256;
       std::vector<std::uint8_t> p_grouped(std::size_t{kRows} * units *
                                           payload_bytes);
-      std::vector<std::uint8_t> h_grouped(std::size_t{kRows} * units * kHdr);
-      rocm::GroupSplitRows(w_host.data(), p_grouped.data(), h_grouped.data(),
-                           kRows, units, unit_bytes, kHdr);
+      std::vector<std::uint8_t> h_grouped(std::size_t{kRows} * units *
+                                          meta_bytes);
+      if (uniform)
+        rocm::GroupUniformRows(w_host.data(), p_grouped.data(),
+                               reinterpret_cast<float*>(h_grouped.data()),
+                               kRows, units);
+      else
+        rocm::GroupSplitRows(w_host.data(), p_grouped.data(), h_grouped.data(),
+                             kRows, units, unit_bytes, kHdr);
       HipCheck(hipMalloc(&w_dev, p_grouped.size()));
       HipCheck(hipMalloc(&meta_dev, h_grouped.size()));
       HipCheck(hipMemcpy(w_dev, p_grouped.data(), p_grouped.size(),
@@ -154,11 +190,12 @@ void TestProjections() {
       HipCheck(hipMemcpy(w_dev, w_grouped.data(), w_grouped.size(),
                          hipMemcpyHostToDevice));
     }
-    const rocm::DeviceGgml w{.rows = kRows,
-                             .cols = kCols,
-                             .kind = ToKind(type),
-                             .data = w_dev,
-                             .meta = meta_dev};
+    const rocm::DeviceGgml w{
+        .rows = kRows,
+        .cols = kCols,
+        .kind = uniform ? rocm::GgmlKind::kQ4_KUniform : ToKind(type),
+        .data = w_dev,
+        .meta = meta_dev};
 
     // CPU reference (per-32-element Q8_1 activations for INT8-WMMA formats,
     // exact FP32 otherwise).

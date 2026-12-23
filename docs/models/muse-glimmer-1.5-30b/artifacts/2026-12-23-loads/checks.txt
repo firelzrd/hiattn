@@ -1,0 +1,14 @@
+SHA-256 (first 20 digits) of the FP32 logits of 1,024 tokens of code: prompt passes, then decoding 16 at a time
+
+Meta's INT4  before prefill 147ba77eeeafdbc5b4dd decode b436b3364fa51e60a0bc
+UD-Q4_K_XL   before prefill 90ca7c40b0a1db931a29 decode 5a1840d6a7f6314244c7
+Meta's INT4  after  prefill 147ba77eeeafdbc5b4dd decode b436b3364fa51e60a0bc
+UD-Q4_K_XL   after  prefill 90ca7c40b0a1db931a29 decode 5a1840d6a7f6314244c7
+UD-IQ4_XS    before prefill b2e0b0f3a6e4ef6e4a59 decode 9947fb3731ed3b32200d
+UD-IQ4_XS    after  prefill b2e0b0f3a6e4ef6e4a59 decode 9947fb3731ed3b32200d
+
+muse_glimmer_draft_probe MODEL DRAFT exact, after: widths 1, 2, 5, 13 and 16, with and without the drafter, logits and residuals of every layer
+
+UD-Q4_K_XL   20 of 20 lines without a difference
+Meta's INT4  20 of 20 lines without a difference
+UD-IQ4_XS    20 of 20 lines without a difference

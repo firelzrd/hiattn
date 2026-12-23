@@ -89,7 +89,11 @@ and `Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf` (15.69 GB, `Q4_K`).
 | `UD-IQ4_XS` | 32,768 | 381.9 tok/s | 76.7 ms (13.03 tok/s) | 80.0 ms | 85.1 ms |
 | `UD-Q4_K_XL` | 0 | 438.9 tok/s | 74.2 ms (13.47 tok/s) | 76.1 ms | 78.7 ms |
 
-Upload takes 0.8 to 1.0 s. `UD-IQ4_XS` is faster than `UD-Q4_K_XL` and within
+E27, December 23, 2026, made prefill at depth 0 faster by 16% (`UD-Q4_K_XL`, 510
+tok/s), 13% (`UD-IQ4_XS`, 491 tok/s) and 1% (INT4), and decoding with `UD-Q4_K_XL`
+by 6% (70.4 ms). The table is from before it. Upload now takes 1.1 to 1.3 s.
+
+Upload took 0.8 to 1.0 s. `UD-IQ4_XS` was faster than `UD-Q4_K_XL` and within
 12% of Meta's INT4 safetensors (`65.1 ms`) while achieving lower perplexity
 ([QUALITY.md](QUALITY.md#gguf-models-ud-iq4_xs-and-ud-q4_k_xl)).
 

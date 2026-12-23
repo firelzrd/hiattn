@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstring>
 #include <gufo/ext/experimental/ggml_dequant.hpp>
 #include <mutex>
@@ -279,6 +280,7 @@ constexpr std::size_t GgmlUnitBytes(GgmlKind kind) {
     case GgmlKind::kIQ3_S:
       return 110;
     case GgmlKind::kQ4_K:
+    case GgmlKind::kQ4_KUniform:
       return 144;
     case GgmlKind::kQ5_K:
       return 176;
@@ -626,23 +628,27 @@ struct StagedRow {
 };
 
 /// Fast INT8-WMMA small-batch kernel (1..16 rows, or 17..32 as two tiles that
-/// share the weights in registers) for Q4_K and Q5_K. The two-tile kernels keep
-/// to 192 VGPRs and 32 KB of LDS, so that four blocks fit a WGP, not three.
-/// Reads split 16-byte headers (`meta`, loaded cooperatively by tid < 128) and
-/// 128- or 160-byte payloads (`data`, software-pipelined into VGPRs).
-template<bool kQ5K, std::uint32_t kTiles>
+/// share the weights in registers) for Q4_K, Q5_K and kQ4_KUniform. The
+/// two-tile kernels keep to 192 VGPRs and 32 KB of LDS, so that four blocks fit
+/// a WGP, not three. Reads split 16-byte headers (`meta`, loaded cooperatively
+/// by tid < 128) and 128- or 160-byte payloads (`data`, software-pipelined into
+/// VGPRs).
+template<GgmlKind K, std::uint32_t kTiles>
 __global__ void __launch_bounds__(kThreads)
     __attribute__((amdgpu_num_vgpr(192)))
     GemvQ45KInt8Kernel(GgmlParts parts, Q8Activations xq, std::uint32_t cols,
                        std::uint32_t rows) {
   constexpr std::uint32_t kTile = 16;
-  constexpr std::size_t kHdr = 16;
+  constexpr bool kQ5K = K == GgmlKind::kQ5_K;
+  constexpr bool kUniform = K == GgmlKind::kQ4_KUniform;
+  constexpr std::size_t kHdr = kUniform ? 8 : 16;
   constexpr std::size_t kPayload = kQ5K ? 160 : 128;
   constexpr std::uint32_t kBlockVecs = kPayload / 16;  // 8 (Q4_K) or 10 (Q5_K)
   __shared__ uint4 s_xq[2][kTiles * kTile][16];
   __shared__ float s_xs[2][kTiles * kTile][8];
   __shared__ float s_xsum[2][kTiles * kTile][8];
-  __shared__ float2 s_sm[kWaves][kTile][8];  // of the current group
+  // Scales and minimums of the current group.
+  __shared__ float2 s_sm[kWaves][kTile][kUniform ? 1 : 8];
   const auto bank = [](std::uint32_t row, std::uint32_t chunk) {
     return chunk ^ (row & 7U);
   };
@@ -690,6 +696,7 @@ __global__ void __launch_bounds__(kThreads)
       run(kTile + x_r, next_high);
   };
   uint4 hdr_next = make_uint4(0, 0, 0, 0);
+  float2 sm_next = make_float2(0.0F, 0.0F);
   const auto fetch_stage = [&](std::uint32_t g) {
     each_tile([&](std::uint32_t r, StagedRow& next) {
       if (r < rows) {
@@ -723,8 +730,13 @@ __global__ void __launch_bounds__(kThreads)
 #pragma unroll
     for (std::uint32_t v = 0; v < kBlockVecs; ++v)
       blk_next[v] = live ? w_vecs[base + v] : make_uint4(0, 0, 0, 0);
-    if (live && half == 0)
-      hdr_next = meta_vecs[std::size_t{g} * grp.tall + w_local];
+    if (live && half == 0) {
+      const std::size_t at = std::size_t{g} * grp.tall + w_local;
+      if constexpr (kUniform)
+        sm_next = reinterpret_cast<const float2*>(grp.meta)[at];
+      else
+        hdr_next = meta_vecs[at];
+    }
   };
 
   float total[kTiles][8] = {};
@@ -740,6 +752,7 @@ __global__ void __launch_bounds__(kThreads)
     for (std::uint32_t v = 0; v < kBlockVecs; ++v)
       now[v] = blk_next[v];
     const uint4 hdr_now = hdr_next;
+    const float2 sm_now = sm_next;
     if (g + 1 < groups)
       fetch_blk(g + 1);
     __syncthreads();
@@ -747,7 +760,9 @@ __global__ void __launch_bounds__(kThreads)
       commit_stage(g + 1);
     if (g + 2 < groups)
       fetch_stage(g + 2);
-    if (half == 0) {
+    if (kUniform && half == 0) {
+      s_sm[wave][sub][0] = sm_now;
+    } else if (half == 0) {
       std::uint8_t hdr[16];
       __builtin_memcpy(hdr, &hdr_now, 16);
       const float d = Half(Load16(hdr));
@@ -811,7 +826,7 @@ __global__ void __launch_bounds__(kThreads)
           const float xsum = s_xsum[st][row][sb];
 #pragma unroll
           for (int i = 0; i < 8; ++i) {
-            const float2 sm = s_sm[wave][2 * i + half][sb];
+            const float2 sm = s_sm[wave][2 * i + half][kUniform ? 0 : sb];
             total[t][i] = fmaf(static_cast<float>(sum[i]) * xs, sm.x,
                                fmaf(xsum, sm.y, total[t][i]));
           }
@@ -838,13 +853,15 @@ __global__ void __launch_bounds__(kThreads)
 /// Fast double-buffered INT8-WMMA prefill GEMM (128x128 tiles) for Q4_K / Q5_K.
 /// Reads split 16-byte headers once per 256-col block (cached in registers
 /// across all 8 sub-blocks) and 128-/160-byte payloads.
-template<bool kQ5K, bool kPartial>
+template<GgmlKind K, bool kPartial>
 __global__ void __launch_bounds__(kThreads)
     GemmQ45KInt8Kernel(GgmlParts parts, Q8Activations xq, std::uint32_t cols,
                        std::uint32_t rows, std::uint32_t first_tile) {
   constexpr std::uint32_t kBm = kRowGroup;  // 128
   constexpr std::uint32_t kBn = 128;
-  constexpr std::size_t kHdr = 16;
+  constexpr bool kQ5K = K == GgmlKind::kQ5_K;
+  constexpr bool kUniform = K == GgmlKind::kQ4_KUniform;
+  constexpr std::size_t kHdr = kUniform ? 8 : 16;
   constexpr std::size_t kPayload = kQ5K ? 160 : 128;
   __shared__ std::uint32_t s_wq[2][kBm][9];
   __shared__ std::uint32_t s_xq[2][kBn][9];
@@ -868,51 +885,34 @@ __global__ void __launch_bounds__(kThreads)
 
   const std::uint32_t lr = tid / 2;    // 0..127
   const std::uint32_t h16 = tid & 1U;  // 0 or 1 (16 bytes each)
-  constexpr std::uint32_t kQsOff = kQ5K ? 32 : 0;
 
-  std::uint32_t wa_next[4];
-  uint4 xq_next;
-  float2 wsm_next;
+  // This thread's share of the next step, as loaded: decoding it here would
+  // wait for the loads before the products. The codes last for two steps, the
+  // header for a group.
+  uint4 codes_next = make_uint4(0, 0, 0, 0);
+  uint4 high_next = make_uint4(0, 0, 0, 0);  // Q5_K's fifth bits
+  uint4 header_next = make_uint4(0, 0, 0, 0);
+  float2 sm_next = make_float2(0.0F, 0.0F);
+  uint4 xq_next = make_uint4(0, 0, 0, 0);
   float xs_next = 0.0F;
   float xsum_next = 0.0F;
 
   const auto fetch = [&](std::uint32_t step) {
     const std::uint32_t g = step >> 3U;
     const std::uint32_t sb = step & 7U;
-    const std::uint32_t grp64 = sb >> 1U;
-    const std::uint32_t sh = (sb & 1U) * 4;
-    const std::uint8_t* const g_base =
-        grp.base + std::size_t{g} * grp.tall * kPayload;
-    if (tid < grp.tall) {
-      const uint4 hdr_v = meta_vecs[std::size_t{g} * grp.tall + tid];
-      std::uint8_t hdr[16];
-      __builtin_memcpy(hdr, &hdr_v, 16);
-      const float d = Half(Load16(hdr));
-      const float dmin = Half(Load16(hdr + 2));
-      float sc, m;
-      ScaleMin(hdr + 4, sb, &sc, &m);
-      wsm_next = make_float2(d * sc, -dmin * m);
-    } else if (tid < kBm) {
-      wsm_next = make_float2(0.0F, 0.0F);
+    if (sb == 0 && tid < grp.tall) {
+      const std::size_t at = std::size_t{g} * grp.tall + tid;
+      if constexpr (kUniform)
+        sm_next = reinterpret_cast<const float2*>(grp.meta)[at];
+      else
+        header_next = meta_vecs[at];
     }
-    if (lr < grp.tall) {
-      const std::uint8_t* const wb = g_base + std::size_t{lr} * kPayload;
-      uint4 qw;
-      __builtin_memcpy(&qw, wb + kQsOff + grp64 * 32 + h16 * 16, 16);
-      wa_next[0] = (qw.x >> sh) & 0x0F0F0F0FU;
-      wa_next[1] = (qw.y >> sh) & 0x0F0F0F0FU;
-      wa_next[2] = (qw.z >> sh) & 0x0F0F0F0FU;
-      wa_next[3] = (qw.w >> sh) & 0x0F0F0F0FU;
-      if constexpr (kQ5K) {
-        uint4 qh;
-        __builtin_memcpy(&qh, wb + h16 * 16, 16);
-        wa_next[0] |= ((qh.x >> sb) & 0x01010101U) << 4U;
-        wa_next[1] |= ((qh.y >> sb) & 0x01010101U) << 4U;
-        wa_next[2] |= ((qh.z >> sb) & 0x01010101U) << 4U;
-        wa_next[3] |= ((qh.w >> sb) & 0x01010101U) << 4U;
-      }
-    } else {
-      wa_next[0] = wa_next[1] = wa_next[2] = wa_next[3] = 0;
+    if (sb % 2 == 0 && lr < grp.tall) {
+      const auto* const block = reinterpret_cast<const uint4*>(
+          grp.base + (std::size_t{g} * grp.tall + lr) * kPayload);
+      codes_next = block[(kQ5K ? 2 : 0) + sb + h16];
+      if (kQ5K && sb == 0)
+        high_next = block[h16];
     }
     const std::uint32_t n = n0 + lr;
     if (n < rows) {
@@ -923,24 +923,46 @@ __global__ void __launch_bounds__(kThreads)
         xs_next = xq.scales[sb_idx];
         xsum_next = xq.sums[sb_idx];
       }
-    } else {
-      xq_next = make_uint4(0, 0, 0, 0);
-      xs_next = 0.0F;
-      xsum_next = 0.0F;
     }
   };
   const auto commit = [&](std::uint32_t step) {
     const std::uint32_t st = step & 1U;
-    if (tid < kBm)
-      s_wsm[st][tid] = wsm_next;
-    s_wq[st][lr][h16 * 4 + 0] = wa_next[0];
-    s_wq[st][lr][h16 * 4 + 1] = wa_next[1];
-    s_wq[st][lr][h16 * 4 + 2] = wa_next[2];
-    s_wq[st][lr][h16 * 4 + 3] = wa_next[3];
-    s_xq[st][lr][h16 * 4 + 0] = xq_next.x;
-    s_xq[st][lr][h16 * 4 + 1] = xq_next.y;
-    s_xq[st][lr][h16 * 4 + 2] = xq_next.z;
-    s_xq[st][lr][h16 * 4 + 3] = xq_next.w;
+    const std::uint32_t sb = step & 7U;
+    if (tid < kBm) {
+      if constexpr (!kUniform) {
+        // Of a header's bytes 4..15: the low 6 bits of the first 8 are scales
+        // and minimums 0..3, their top bits those of 4..7, whose low ones
+        // follow.
+        const std::uint32_t at = 8 * (sb & 3U);
+        const std::uint32_t sc = (header_next.y >> at) & 0xFFU;
+        const std::uint32_t m = (header_next.z >> at) & 0xFFU;
+        const std::uint32_t low = (header_next.w >> at) & 0xFFU;
+        const float d = Half(static_cast<std::uint16_t>(header_next.x));
+        const float dmin =
+            Half(static_cast<std::uint16_t>(header_next.x >> 16U));
+        sm_next = make_float2(
+            d * static_cast<float>(sb < 4 ? sc & 63U
+                                          : (low & 15U) | (sc >> 6U) << 4U),
+            -dmin * static_cast<float>(sb < 4 ? m & 63U
+                                              : (low >> 4U) | (m >> 6U) << 4U));
+      }
+      s_wsm[st][tid] = sm_next;
+    }
+    const std::uint32_t sh = (sb & 1U) * 4;
+    const auto code = [&](std::uint32_t low, std::uint32_t high) {
+      const std::uint32_t four = (low >> sh) & 0x0F0F0F0FU;
+      return kQ5K ? four | ((high >> sb) & 0x01010101U) << 4U : four;
+    };
+    std::uint32_t* const w = &s_wq[st][lr][h16 * 4];
+    w[0] = code(codes_next.x, high_next.x);
+    w[1] = code(codes_next.y, high_next.y);
+    w[2] = code(codes_next.z, high_next.z);
+    w[3] = code(codes_next.w, high_next.w);
+    std::uint32_t* const x = &s_xq[st][lr][h16 * 4];
+    x[0] = xq_next.x;
+    x[1] = xq_next.y;
+    x[2] = xq_next.z;
+    x[3] = xq_next.w;
     if (h16 == 0) {
       s_xs[st][lr] = xs_next;
       s_xsum[st][lr] = xsum_next;
@@ -1249,6 +1271,7 @@ __global__ void __launch_bounds__(kThreads)
   constexpr std::size_t kUnit = 110;
   __shared__ std::uint32_t s_wq[2][kBm][9];
   __shared__ std::uint32_t s_xq[2][kBn][9];
+  __shared__ std::uint32_t s_grid[512];
   __shared__ float s_wdb[2][kBm];
   __shared__ float s_xs[2][kBn];
 
@@ -1267,9 +1290,16 @@ __global__ void __launch_bounds__(kThreads)
   const std::uint32_t lr = tid / 2;
   const std::uint32_t h16 = tid & 1U;
 
-  std::uint32_t wa_next[4];
-  uint4 xq_next;
-  float wdb_next = 0.0F;
+  s_grid[tid] = kIq3sGridDev[tid];
+  s_grid[tid + kThreads] = kIq3sGridDev[tid + kThreads];
+
+  // This thread's share of the next step, as loaded (GemmQ45KInt8Kernel).
+  std::uint32_t qs_next = 0;     // four grid indices, without their top bits
+  std::uint32_t signs_next = 0;  // of their 16 values
+  std::uint32_t qh_next = 0;     // the top bits of a sub-block's eight
+  std::uint32_t scales_next = 0;
+  std::uint16_t d_next = 0;
+  uint4 xq_next = make_uint4(0, 0, 0, 0);
   float xs_next = 0.0F;
 
   const auto fetch = [&](std::uint32_t step) {
@@ -1277,34 +1307,16 @@ __global__ void __launch_bounds__(kThreads)
     const std::uint32_t sb = step & 7U;
     const std::uint8_t* const g_base =
         grp.base + std::size_t{g} * grp.tall * kUnit;
-    if (tid < grp.tall) {
+    if (sb == 0 && tid < grp.tall) {
       const std::uint8_t* const wb = g_base + std::size_t{tid} * kUnit;
-      const float d = Half(Load16(wb));
-      const std::uint32_t sbyte = wb[106 + (sb >> 1U)];
-      const std::uint32_t sn = (sb & 1U) ? (sbyte >> 4U) : (sbyte & 0xFU);
-      wdb_next = d * static_cast<float>(1 + 2 * sn);
-    } else if (tid < kBm) {
-      wdb_next = 0.0F;
+      __builtin_memcpy(&d_next, wb, 2);
+      __builtin_memcpy(&scales_next, wb + 106, 4);
     }
     if (lr < grp.tall) {
       const std::uint8_t* const wb = g_base + std::size_t{lr} * kUnit;
-      const std::uint32_t qh = wb[66 + sb];
-      const std::uint32_t l_base = h16 * 2;
-#pragma unroll
-      for (std::uint32_t k = 0; k < 2; ++k) {
-        const std::uint32_t l = l_base + k;
-        const std::uint32_t qs0 = wb[2 + sb * 8 + 2 * l];
-        const std::uint32_t qs1 = wb[2 + sb * 8 + 2 * l + 1];
-        const std::uint32_t g0 =
-            kIq3sGridDev[qs0 | ((qh << (8 - 2 * l)) & 256U)];
-        const std::uint32_t g1 =
-            kIq3sGridDev[qs1 | ((qh << (7 - 2 * l)) & 256U)];
-        const std::uint32_t signs = wb[74 + sb * 4 + l];
-        wa_next[2 * k] = ApplySign4(g0, signs & 0xFU);
-        wa_next[2 * k + 1] = ApplySign4(g1, signs >> 4U);
-      }
-    } else {
-      wa_next[0] = wa_next[1] = wa_next[2] = wa_next[3] = 0;
+      __builtin_memcpy(&qs_next, wb + 2 + sb * 8 + h16 * 4, 4);
+      signs_next = Load16(wb + 74 + sb * 4 + h16 * 2);
+      qh_next = wb[66 + sb];
     }
     const std::uint32_t n = n0 + lr;
     if (n < rows) {
@@ -1313,26 +1325,30 @@ __global__ void __launch_bounds__(kThreads)
           *reinterpret_cast<const uint4*>(xq.codes + sb_idx * 8 + h16 * 4);
       if (h16 == 0)
         xs_next = xq.scales[sb_idx];
-    } else {
-      xq_next = make_uint4(0, 0, 0, 0);
-      xs_next = 0.0F;
     }
   };
   const auto commit = [&](std::uint32_t step) {
     const std::uint32_t st = step & 1U;
+    const std::uint32_t sb = step & 7U;
     if (tid < kBm)
-      s_wdb[st][tid] = wdb_next;
-    s_wq[st][lr][h16 * 4 + 0] = wa_next[0];
-    s_wq[st][lr][h16 * 4 + 1] = wa_next[1];
-    s_wq[st][lr][h16 * 4 + 2] = wa_next[2];
-    s_wq[st][lr][h16 * 4 + 3] = wa_next[3];
+      s_wdb[st][tid] =
+          Half(d_next) *
+          static_cast<float>(1 + 2 * ((scales_next >> (4 * sb)) & 15U));
+    if (h16 == 0)
+      s_xs[st][lr] = xs_next;
+#pragma unroll
+    for (std::uint32_t k = 0; k < 4; ++k) {
+      const std::uint32_t index = ((qs_next >> (8 * k)) & 0xFFU) |
+                                  (((qh_next >> (h16 * 4 + k)) & 1U) << 8U);
+      s_wq[st][lr][h16 * 4 + k] =
+          ApplySign4(s_grid[index], (signs_next >> (4 * k)) & 15U);
+    }
     s_xq[st][lr][h16 * 4 + 0] = xq_next.x;
     s_xq[st][lr][h16 * 4 + 1] = xq_next.y;
     s_xq[st][lr][h16 * 4 + 2] = xq_next.z;
     s_xq[st][lr][h16 * 4 + 3] = xq_next.w;
-    if (h16 == 0)
-      s_xs[st][lr] = xs_next;
   };
+  __syncthreads();
 
   float acc[2][4][8] = {};
   fetch(0);
@@ -1613,9 +1629,12 @@ __global__ void __launch_bounds__(kThreads)
   const std::uint32_t lr = tid / 2;
   const std::uint32_t h16 = tid & 1U;
 
-  std::uint32_t wa_next[4];
-  uint4 xq_next;
-  float2 wsc_next = make_float2(0.0F, 0.0F);
+  // This thread's share of the next step, as loaded (GemmQ45KInt8Kernel).
+  uint4 low_next = make_uint4(0, 0, 0, 0);
+  uint4 high_next = make_uint4(0, 0, 0, 0);
+  std::uint32_t scales_next = 0;  // two of 8 bits
+  std::uint16_t d_next = 0;
+  uint4 xq_next = make_uint4(0, 0, 0, 0);
   float xs_next = 0.0F;
 
   const auto fetch = [&](std::uint32_t step) {
@@ -1623,32 +1642,19 @@ __global__ void __launch_bounds__(kThreads)
     const std::uint32_t sb32 = step & 7U;
     const std::uint32_t n = sb32 >> 2U;
     const std::uint32_t q = sb32 & 3U;
-    const std::uint32_t ql_pair = q & 1U;
-    const std::uint32_t ql_shift = q < 2 ? 0U : 4U;
-    const std::uint32_t qh_shift = 2U * q;
     const std::uint8_t* const g_base =
         grp.base + std::size_t{g} * grp.tall * kUnit;
     if (tid < grp.tall) {
       const std::uint8_t* const wb = g_base + std::size_t{tid} * kUnit;
-      const float d = Half(Load16(wb + 208));
-      const auto* const sc = reinterpret_cast<const std::int8_t*>(wb + 192);
-      const std::uint32_t sb16 = 8 * n + 2 * q;
-      wsc_next = make_float2(d * static_cast<float>(sc[sb16]),
-                             d * static_cast<float>(sc[sb16 + 1]));
-    } else if (tid < kBm) {
-      wsc_next = make_float2(0.0F, 0.0F);
+      scales_next = Load16(wb + 192 + 2 * sb32);
+      if (sb32 == 0)
+        __builtin_memcpy(&d_next, wb + 208, 2);
     }
     if (lr < grp.tall) {
       const std::uint8_t* const wb = g_base + std::size_t{lr} * kUnit;
-      uint4 qlv, qhv;
-      __builtin_memcpy(&qlv, wb + 64 * n + ql_pair * 32 + h16 * 16, 16);
-      __builtin_memcpy(&qhv, wb + 128 + 32 * n + h16 * 16, 16);
-      wa_next[0] = Q6Signed4(qlv.x, qhv.x, ql_shift, qh_shift);
-      wa_next[1] = Q6Signed4(qlv.y, qhv.y, ql_shift, qh_shift);
-      wa_next[2] = Q6Signed4(qlv.z, qhv.z, ql_shift, qh_shift);
-      wa_next[3] = Q6Signed4(qlv.w, qhv.w, ql_shift, qh_shift);
-    } else {
-      wa_next[0] = wa_next[1] = wa_next[2] = wa_next[3] = 0;
+      __builtin_memcpy(&low_next, wb + 64 * n + (q & 1U) * 32 + h16 * 16, 16);
+      if (q == 0)
+        __builtin_memcpy(&high_next, wb + 128 + 32 * n + h16 * 16, 16);
     }
     const std::uint32_t row = n0 + lr;
     if (row < rows) {
@@ -1657,25 +1663,31 @@ __global__ void __launch_bounds__(kThreads)
           *reinterpret_cast<const uint4*>(xq.codes + sb_idx * 8 + h16 * 4);
       if (h16 == 0)
         xs_next = xq.scales[sb_idx];
-    } else {
-      xq_next = make_uint4(0, 0, 0, 0);
-      xs_next = 0.0F;
     }
   };
   const auto commit = [&](std::uint32_t step) {
     const std::uint32_t st = step & 1U;
-    if (tid < kBm)
-      s_wsc[st][tid] = wsc_next;
-    s_wq[st][lr][h16 * 4 + 0] = wa_next[0];
-    s_wq[st][lr][h16 * 4 + 1] = wa_next[1];
-    s_wq[st][lr][h16 * 4 + 2] = wa_next[2];
-    s_wq[st][lr][h16 * 4 + 3] = wa_next[3];
-    s_xq[st][lr][h16 * 4 + 0] = xq_next.x;
-    s_xq[st][lr][h16 * 4 + 1] = xq_next.y;
-    s_xq[st][lr][h16 * 4 + 2] = xq_next.z;
-    s_xq[st][lr][h16 * 4 + 3] = xq_next.w;
+    const std::uint32_t q = step & 3U;
+    if (tid < kBm) {
+      const float d = Half(d_next);
+      const auto low = static_cast<std::int8_t>(scales_next);
+      const auto high = static_cast<std::int8_t>(scales_next >> 8U);
+      s_wsc[st][tid] = make_float2(d * static_cast<float>(low),
+                                   d * static_cast<float>(high));
+    }
     if (h16 == 0)
       s_xs[st][lr] = xs_next;
+    const std::uint32_t low_shift = q < 2 ? 0U : 4U;
+    std::uint32_t* const w = &s_wq[st][lr][h16 * 4];
+    w[0] = Q6Signed4(low_next.x, high_next.x, low_shift, 2 * q);
+    w[1] = Q6Signed4(low_next.y, high_next.y, low_shift, 2 * q);
+    w[2] = Q6Signed4(low_next.z, high_next.z, low_shift, 2 * q);
+    w[3] = Q6Signed4(low_next.w, high_next.w, low_shift, 2 * q);
+    std::uint32_t* const x = &s_xq[st][lr][h16 * 4];
+    x[0] = xq_next.x;
+    x[1] = xq_next.y;
+    x[2] = xq_next.z;
+    x[3] = xq_next.w;
   };
 
   float acc[2][4][8] = {};
@@ -1753,7 +1765,8 @@ __global__ void __launch_bounds__(kThreads)
 
 constexpr bool UsesQ8Int8(GgmlKind kind) {
   return kind == GgmlKind::kQ4_K || kind == GgmlKind::kQ5_K ||
-         kind == GgmlKind::kIQ3_S || kind == GgmlKind::kQ6_K;
+         kind == GgmlKind::kIQ3_S || kind == GgmlKind::kQ6_K ||
+         kind == GgmlKind::kQ4_KUniform;
 }
 
 /// Launches a narrow kernel for one tile of 16 rows or for two.
@@ -1780,18 +1793,18 @@ void RunParts(const GgmlParts& parts, std::uint32_t total_blocks,
               const float* x, Q8Activations xq, std::uint32_t cols,
               std::uint32_t rows, hipStream_t stream) {
   if constexpr (UsesQ8Int8(K)) {
-    if constexpr (K == GgmlKind::kQ4_K || K == GgmlKind::kQ5_K) {
-      constexpr bool kQ5K = (K == GgmlKind::kQ5_K);
+    if constexpr (K == GgmlKind::kQ4_K || K == GgmlKind::kQ5_K ||
+                  K == GgmlKind::kQ4_KUniform) {
       if (rows <= 2 * kMaxGemvRows) {
         LaunchTiles(rows, [&]<std::uint32_t kTiles>() {
-          GemvQ45KInt8Kernel<kQ5K, kTiles>
+          GemvQ45KInt8Kernel<K, kTiles>
               <<<total_blocks, kThreads, 0, stream>>>(parts, xq, cols, rows);
         });
       } else {
         LaunchBlocks(
             rows, [&]<bool kPartial>(std::uint32_t first, std::uint32_t count) {
               const dim3 grid(total_blocks, count);
-              GemmQ45KInt8Kernel<kQ5K, kPartial>
+              GemmQ45KInt8Kernel<K, kPartial>
                   <<<grid, kThreads, 0, stream>>>(parts, xq, cols, rows, first);
             });
       }
@@ -1906,6 +1919,67 @@ void GroupSplitRows(const std::uint8_t* from, std::uint8_t* to_payload,
   }
 }
 
+namespace {
+/// The 6-bit scales and minimums of a Q4_K header's 8 sub-blocks are bit fields
+/// of these three words: low 6 bits of the first four, then the other four's
+/// low 4 bits, with their high 2 bits on top of the first four's bytes.
+struct Q4KHeader {
+  std::uint16_t d, dmin;
+  std::uint32_t scales, mins, rest;
+  [[nodiscard]] std::uint32_t Scale() const { return scales & 63U; }
+  [[nodiscard]] std::uint32_t Min() const { return mins & 63U; }
+  [[nodiscard]] bool Uniform() const {
+    constexpr std::uint32_t kEach = 0x01010101U;
+    const std::uint32_t s = Scale();
+    const std::uint32_t m = Min();
+    return scales == (s | (s >> 4U) << 6U) * kEach &&
+           mins == (m | (m >> 4U) << 6U) * kEach &&
+           rest == ((s & 15U) | (m & 15U) << 4U) * kEach;
+  }
+};
+static_assert(sizeof(Q4KHeader) == 16);
+Q4KHeader ReadQ4KHeader(const std::uint8_t* block) {
+  Q4KHeader header;
+  std::memcpy(&header, block, sizeof(header));
+  return header;
+}
+}  // namespace
+
+bool UniformQ4K(const std::uint8_t* blocks, std::size_t rows,
+                std::size_t units) {
+  for (std::size_t i = 0; i < rows * units; ++i) {
+    if (!ReadQ4KHeader(blocks + i * GgmlUnitBytes(GgmlKind::kQ4_K)).Uniform())
+      return false;
+  }
+  return true;
+}
+
+void GroupUniformRows(const std::uint8_t* from, std::uint8_t* to_payload,
+                      float* to_scale_min, std::size_t rows,
+                      std::size_t units) {
+  constexpr std::size_t kUnit = GgmlUnitBytes(GgmlKind::kQ4_K);
+  constexpr std::size_t kPayload = kUnit - sizeof(Q4KHeader);
+  for (std::size_t first = 0; first < rows; first += kRowGroup) {
+    const std::size_t tall = std::min<std::size_t>(kRowGroup, rows - first);
+    for (std::size_t unit = 0; unit < units; ++unit) {
+      for (std::size_t row = first; row < first + tall; ++row) {
+        const std::uint8_t* const block = from + (row * units + unit) * kUnit;
+        const Q4KHeader h = ReadQ4KHeader(block);
+        *to_scale_min++ = static_cast<float>(std::bit_cast<_Float16>(h.d)) *
+                          static_cast<float>(h.Scale());
+        *to_scale_min++ = -static_cast<float>(std::bit_cast<_Float16>(h.dmin)) *
+                          static_cast<float>(h.Min());
+        std::memcpy(to_payload, block + sizeof(Q4KHeader), kPayload);
+        to_payload += kPayload;
+      }
+    }
+  }
+}
+
+bool ReadsQ8(GgmlKind kind) {
+  return UsesQ8Int8(kind);
+}
+
 std::size_t GgmlRowBytes(GgmlKind kind, std::uint32_t cols) {
   switch (kind) {
     case GgmlKind::kF32:
@@ -1921,6 +1995,7 @@ std::size_t GgmlRowBytes(GgmlKind kind, std::uint32_t cols) {
     case GgmlKind::kIQ3_S:
       return std::size_t{cols} / 256 * 110;
     case GgmlKind::kQ4_K:
+    case GgmlKind::kQ4_KUniform:
       return std::size_t{cols} / 256 * 144;
     case GgmlKind::kQ5_K:
       return std::size_t{cols} / 256 * 176;
@@ -1968,12 +2043,19 @@ std::size_t GgmlRowBytes(GgmlKind kind, std::uint32_t cols) {
     case GgmlKind::kIQ4_XS:                 \
       CALL<GgmlKind::kIQ4_XS>(__VA_ARGS__); \
       return;                               \
+    case GgmlKind::kQ4_KUniform:            \
+      break;                                \
   }                                         \
   throw std::invalid_argument("muse_glimmer: unsupported GGML type")
 
 void DispatchParts(GgmlKind RunParts_kind, const GgmlParts& parts,
                    std::uint32_t total_blocks, const float* x, Q8Activations xq,
                    std::uint32_t cols, std::uint32_t rows, hipStream_t stream) {
+  if (RunParts_kind == GgmlKind::kQ4_KUniform) {  // not one of a file's
+    RunParts<GgmlKind::kQ4_KUniform>(parts, total_blocks, x, xq, cols, rows,
+                                     stream);
+    return;
+  }
   MUSE_GGML_DISPATCH(RunParts, parts, total_blocks, x, xq, cols, rows, stream);
 }
 
