@@ -77,6 +77,8 @@ Executor::Executor(const DeviceModel& model, std::uint32_t max_rows,
                        c.num_kv_heads,
                        std::min(max_context_, c.sliding_window + kMaxGemvRows),
                        kSlidingSegments)));
+    if (Hia().On() && c.qat_rounding)
+      place(hia_, HiaScratchFloats(c.num_kv_heads, max_context_, max_rows_));
     if (draft_ != nullptr) {
       // They hold the drafter's keys and values afterwards.
       const std::size_t width = std::max(c.hidden_size, draft_->config.KvDim());
@@ -204,6 +206,51 @@ std::unique_ptr<KvCache> Executor::CreateCache(std::uint32_t max_context,
                               .v = reinterpret_cast<std::uint16_t*>(at + half),
                               .ring_tiles = ring});
   }
+  if (Hia().On() && c.qat_rounding) {
+    const std::uint32_t tiles =
+        RoundUp(max_context / kHiaChunk + 1, kKeyTile) / kKeyTile;
+    const std::size_t half = half_tile * tiles;
+    const std::size_t bias =
+        std::size_t{c.num_kv_heads} * tiles * kKeyTile * sizeof(float);
+    const std::size_t read =
+        std::size_t{c.num_kv_heads} * Hia().tiles * sizeof(std::uint32_t);
+    // A chunk's 16 means of alike keys take a tile of packed keys.
+    const std::size_t chunks = std::size_t{tiles} * kKeyTile;
+    const std::size_t counts =
+        chunks * c.num_kv_heads * kKeyTile * sizeof(float);
+    const std::size_t subs = chunks * (code_tile + meta_tile) + counts;
+    const std::size_t each = 2 * half + (subs + bias + read + 255) / 256 * 256;
+    std::size_t global = 0;
+    for (std::uint32_t i = 0; i < c.num_layers; ++i)
+      global += c.IsSliding(i) ? 0 : 1;
+    if (hipMalloc(&cache->hia.allocation, each * global) != hipSuccess) {
+      cache->hia.allocation = nullptr;
+      if (error != nullptr)
+        *error = "muse_glimmer: no device memory for the means of chunks";
+      return nullptr;
+    }
+    Check(hipMemset(cache->hia.allocation, 0, each * global), "clearing means");
+    auto* to = static_cast<std::uint8_t*>(cache->hia.allocation);
+    cache->hia.layers.resize(c.num_layers);
+    for (std::uint32_t i = 0; i < c.num_layers; ++i) {
+      if (c.IsSliding(i))
+        continue;
+      cache->hia.layers[i] = {
+          .means = {.k = reinterpret_cast<std::uint16_t*>(to),
+                    .v = reinterpret_cast<std::uint16_t*>(to + half),
+                    .ring_tiles = tiles},
+          .subs = {.k = reinterpret_cast<std::uint16_t*>(to + 2 * half),
+                   .ring_tiles = static_cast<std::uint32_t>(chunks),
+                   .k_meta = reinterpret_cast<std::uint32_t*>(
+                       to + 2 * half + chunks * code_tile),
+                   .packed = true},
+          .sub_bias = reinterpret_cast<float*>(to + 2 * half + subs - counts),
+          .bias = reinterpret_cast<float*>(to + 2 * half + subs),
+          .read =
+              reinterpret_cast<std::uint32_t*>(to + 2 * half + subs + bias)};
+      to += each;
+    }
+  }
   return cache;
 }
 
@@ -316,18 +363,28 @@ void Executor::Layer(std::span<const Run> runs, std::uint32_t index,
                  .sums = act_.sums + row * (c.QDim() / kGroupSize),
                  .scale = act_.scale + row};
     }
-    Attention({.q = q,
-               .gate = attn_gate_ + row * c.QDim(),
-               .cache = view,
-               .out = attn_ + row * c.QDim(),
-               .partials = partials_,
-               .rows = run.rows,
-               .kv_heads = c.num_kv_heads,
-               .first_position = run.first_position,
-               .window = sliding ? c.sliding_window : 0,
-               .segments = sliding ? kSlidingSegments : kGlobalSegments,
-               .out_act = run_act},
-              stream_);
+    const AttentionArgs attend{
+        .q = q,
+        .gate = attn_gate_ + row * c.QDim(),
+        .cache = view,
+        .out = attn_ + row * c.QDim(),
+        .partials = partials_,
+        .rows = run.rows,
+        .kv_heads = c.num_kv_heads,
+        .first_position = run.first_position,
+        .window = sliding ? c.sliding_window : 0,
+        .segments = sliding ? kSlidingSegments : kGlobalSegments,
+        .out_act = run_act};
+    const HiaCache& hia = run.cache->hia;
+    if (!sliding && hia.chunks != 0 && run.rows > kMaxGemvRows) {
+      HiaPrompt(attend, hia, hia.layers[index], hia_, stream_);
+    } else if (!sliding && hia.chunks != 0) {
+      if (hia.choose)
+        HiaChoose(attend, hia, hia.layers[index], hia_, stream_);
+      HiaAttention(attend, hia, hia.layers[index], stream_);
+    } else {
+      Attention(attend, stream_);
+    }
     row += run.rows;
   }
   if (!fused_quantize)
@@ -474,6 +531,8 @@ bool Executor::Forward(std::span<const Run> runs,
     if (token < 0 || static_cast<std::uint32_t>(token) >= c.vocab_size)
       throw std::invalid_argument("muse_glimmer: token out of range");
   }
+  for (const Run& run : runs)
+    run.cache->hia.Begin(run.first_position, run.rows);
   // The previous forward may still be reading the token buffer.
   Check(hipStreamSynchronize(stream_), "forward");
   std::ranges::copy(tokens, tokens_);

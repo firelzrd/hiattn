@@ -352,6 +352,7 @@ void CacheAdapter::BeginRestore(
     if (cache::HasRows(component.kind))
       s.guard_.BeforeOverwrite(component.id, 0, all);
   }
+  s.session_->cache->hia.Reset();
   s.expected_ = std::move(expected);
   s.loaded_.assign(components_.size(), {});
   s.metadata_ = {};

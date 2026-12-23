@@ -33,7 +33,7 @@ endif()
 gufo_extension_target(
   NAME gufo_muse_glimmer_hip
   SOURCES cache_adapter.cpp engine.cpp hip/device_model.cpp
-    hip/draft_model.cpp hip/drafter.cpp hip/executor.cpp runner.cpp
+    hip/draft_model.cpp hip/drafter.cpp hip/executor.cpp hip/hia.cpp runner.cpp
     vision/encoder.cpp
   LINK_LIBRARIES gufo_muse_glimmer_core gufo_ext_runtime gufo_ext_core
     gufo_ext_cache gufo_ext_hip

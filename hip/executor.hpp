@@ -12,6 +12,7 @@
 
 #include "hip/device_model.hpp"
 #include "hip/draft_model.hpp"
+#include "hip/hia.hpp"
 #include "hip/layers.hpp"
 
 namespace gufo::models::muse_glimmer::rocm {
@@ -36,6 +37,7 @@ struct KvCache {
   std::uint32_t max_context{0};
   std::size_t bytes{0};
   void* allocation{nullptr};
+  HiaCache hia;
 };
 
 /// Runs the language model on one stream. Scratch is shared by every cache;
@@ -126,6 +128,7 @@ private:
   float *x_{nullptr}, *hidden_{nullptr};
   float *q_{nullptr}, *k_{nullptr}, *v_{nullptr};
   float *attn_gate_{nullptr}, *attn_{nullptr}, *partials_{nullptr};
+  float* hia_{nullptr};  ///< HiaScratchFloats, when it is on
   std::uint16_t* q_half_{nullptr};
   float *gate_{nullptr}, *up_{nullptr}, *logits_{nullptr};
   float* xn_{nullptr};  ///< GGUF: the normalized input of a projection
