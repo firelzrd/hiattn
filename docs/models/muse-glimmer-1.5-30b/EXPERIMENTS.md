@@ -31,6 +31,7 @@ One section per experiment, kept or not. Measurements are on Strix Halo
 | E24 | Prompt lookup speculation (`<gufo/ext/prompt_lookup.hpp>`) before DFlash2 | file-edit +8.0% greedy / +12.3% sampled with drafter (+601% / +551% without); C++ refactor +2.8% / +4.8%; all replies identical | retained |
 | E25 | 32 shared rows and drafts of eight sessions in one pass | four requests at once: INT4 code 81.0 → 98.3, prose 53.1 → 67.7 tok/s; `UD-IQ4_XS` 42.8 → 46.7 and 34.3 → 36.8; more than four no longer fail | retained |
 | E26 | Two-tile GGUF kernels within 192 VGPRs and 32 KB of LDS; the GGUF draft head once for all sessions | `UD-IQ4_XS`: 32 rows 115.5 → 95 ms, a draft for four 36.7 → 26 ms; four requests at once +12% on 0.2.0; one row +0.3 ms | retained |
+| E27 | Prefill kernels unpack weights after they arrive; 8-byte headers for uniform `Q4_K` | 2,048 tokens: `UD-Q4_K_XL` 4,644 → 4,015 ms, `UD-IQ4_XS` 4,710 → 4,173 ms, INT4 2,627 → 2,595 ms; the same bits | retained |
 
 ## E1: INT8 activations in the drafter
 
