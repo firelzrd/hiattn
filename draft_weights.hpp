@@ -33,8 +33,6 @@ struct DraftConfig {
   std::uint32_t top_k{0};           ///< 16 candidates per position
   /// Target layers whose outputs it reads: 1, 13, 25, 37, 49.
   std::vector<std::uint32_t> target_layers;
-  /// Interleaved rotary pairs (2i, 2i + 1), for GGUF drafters.
-  bool interleaved_rope{false};
   bool is_gguf{false};
 
   [[nodiscard]] std::uint32_t QDim() const noexcept {

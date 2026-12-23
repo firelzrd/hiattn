@@ -15,6 +15,7 @@
 
 #include "check.hpp"
 #include "reference.hpp"
+#include "tiny_gguf.hpp"
 #include "tiny_model.hpp"
 
 using namespace gufo::models::muse_glimmer;
@@ -510,33 +511,14 @@ void TestScoreCandidates() {
 
 }  // namespace
 
-int main() {
-  int devices = 0;
-  if (hipGetDeviceCount(&devices) != hipSuccess || devices == 0)
-    return 77;
-  TestMultiplyBrain(300, 6656, 31);
-  TestMultiplyBrain(1664, 576, 16);
-  TestTopCandidates();
-  TestArgmaxRows();
-  TestScoreCandidates();
-  const test::TinyModel files;
-  const test::TinyDraft draft_files;
+/// Compares the drafts of `draft_weights` with the CPU reference on `packed`,
+/// the same drafter in INT4. A GGUF drafter's FP32 matrices take their inputs
+/// unrounded.
+void TestDrafts(const ModelWeights& weights, const DraftWeights& packed,
+                const DraftWeights& draft_weights) {
   std::string error;
-  const auto weights = ModelWeights::Open(files.path, &error);
-  CHECK(weights);
-  const auto draft_weights =
-      DraftWeights::Open(draft_files.path, weights->config, &error);
-  if (!draft_weights)
-    std::fprintf(stderr, "%s\n", error.c_str());
-  CHECK(draft_weights);
-  {
-    const test::TinyDraft broken("layers.1.mlp_conv.base_kernel");
-    CHECK(!DraftWeights::Open(broken.path, weights->config, &error));
-    CHECK(error.find("base_kernel") != std::string::npos);
-    CHECK(!DraftWeights::Open(files.path, weights->config, &error));
-  }
-  const auto model = rocm::DeviceModel::Upload(*weights, &error);
-  const auto draft = rocm::DraftModel::Upload(*draft_weights, &error);
+  const auto model = rocm::DeviceModel::Upload(weights, &error);
+  const auto draft = rocm::DraftModel::Upload(draft_weights, &error);
   CHECK(model && draft);
 
   std::vector<std::int32_t> tokens(400);
@@ -545,14 +527,15 @@ int main() {
   ReferenceOptions options;
   std::vector<std::vector<float>> residuals;
   options.residuals = &residuals;
-  (void)ReferenceLogits(*weights, tokens, options);
+  (void)ReferenceLogits(weights, tokens, options);
   std::vector<float> features;
   for (std::size_t t = 0; t < tokens.size(); ++t) {
-    for (const std::uint32_t layer : draft_weights->config.target_layers)
+    for (const std::uint32_t layer : draft_weights.config.target_layers)
       features.insert(features.end(), &residuals[layer][t * 512],
                       &residuals[layer][t * 512] + 512);
   }
-  const DraftReference reference(*weights, *draft_weights, features, true);
+  const DraftReference reference(weights, packed, features,
+                                 !draft_weights.config.is_gguf);
 
   constexpr std::uint32_t kContext = 448;
   rocm::Executor prefill(*model, 40, 1, kContext, draft.get());
@@ -605,5 +588,41 @@ int main() {
   // Scores are around 10. A position with almost no context rests on few INT8
   // codes, which rounding may move.
   CHECK(worst < 0.25 && chains * 10 >= compared * 9);
+}
+
+int main() {
+  int devices = 0;
+  if (hipGetDeviceCount(&devices) != hipSuccess || devices == 0)
+    return 77;
+  TestMultiplyBrain(300, 6656, 31);
+  TestMultiplyBrain(1664, 576, 16);
+  TestTopCandidates();
+  TestArgmaxRows();
+  TestScoreCandidates();
+  const test::TinyModel files;
+  const test::TinyDraft draft_files;
+  std::string error;
+  const auto weights = ModelWeights::Open(files.path, &error);
+  CHECK(weights);
+  const auto draft_weights =
+      DraftWeights::Open(draft_files.path, weights->config, &error);
+  if (!draft_weights)
+    std::fprintf(stderr, "%s\n", error.c_str());
+  CHECK(draft_weights);
+  {
+    const test::TinyDraft broken("layers.1.mlp_conv.base_kernel");
+    CHECK(!DraftWeights::Open(broken.path, weights->config, &error));
+    CHECK(error.find("base_kernel") != std::string::npos);
+    CHECK(!DraftWeights::Open(files.path, weights->config, &error));
+  }
+  TestDrafts(*weights, *draft_weights, *draft_weights);
+  std::printf("the same drafter as GGUF\n");
+  const test::TinyDraftGguf gguf_files(draft_files);
+  const auto gguf_weights =
+      DraftWeights::Open(gguf_files.file, weights->config, &error);
+  if (!gguf_weights)
+    std::fprintf(stderr, "%s\n", error.c_str());
+  CHECK(gguf_weights);
+  TestDrafts(*weights, *draft_weights, *gguf_weights);
   return 0;
 }

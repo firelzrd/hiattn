@@ -174,7 +174,6 @@ DraftConfig FromGgufOrThrow(const core::GgufReader& reader,
               c.hidden_size % c.conv_group == 0 &&
               c.ffn_size % kGroupSize == 0 && c.QDim() % kGroupSize == 0,
           "unsupported dimensions");
-  c.interleaved_rope = true;
   c.is_gguf = true;
   return c;
 }
