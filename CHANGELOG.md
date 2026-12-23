@@ -5,6 +5,12 @@ Notable user-facing changes are recorded here. Versions follow `version` in
 
 ## Unreleased
 
+### Features
+
+* **windows:** the extension builds and runs on Windows. Loading Meta's INT4
+  with the drafter takes 16.9 GiB of memory there at its peak instead of 29.1,
+  as pages copied to the GPU are released.
+
 ### Bug fixes
 
 * **serving:** more than four requests decoding together no longer fail with
