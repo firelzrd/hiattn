@@ -31,6 +31,8 @@ Notable user-facing changes are recorded here. Versions follow `version` in
   `UD-IQ4_XS`.
 * **prefill:** a prompt's last rows no longer cost a whole block of 128: 17 rows
   take 80 ms instead of 158 with Meta's INT4.
+* **gguf:** prompts are read 16% faster with `UD-Q4_K_XL` and 13% faster with
+  `UD-IQ4_XS`, and `UD-Q4_K_XL` decodes 6% faster. Results are the same, to the bit.
 
 ## 0.2.0 (2026-12-21)
 

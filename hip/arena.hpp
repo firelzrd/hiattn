@@ -4,6 +4,7 @@
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -50,6 +51,27 @@ inline GgmlKind KindOf(core::GgmlType type) {
   }
 }
 
+/// Whether every block of a Q4_K matrix has one scale and one minimum.
+inline bool IsUniformQ4K(const GgmlMatrix& m) {
+  constexpr std::size_t kThreads = 16;
+  const std::size_t share = (m.rows + kThreads - 1) / kThreads;
+  std::atomic<bool> uniform{true};
+  std::vector<std::jthread> workers;
+  for (std::size_t first = 0; first < m.rows; first += share) {
+    workers.emplace_back([&, first] {
+      constexpr std::size_t kRows = 8;  // between looks at the other threads
+      const std::size_t end = std::min<std::size_t>(first + share, m.rows);
+      for (std::size_t r = first; r < end && uniform; r += kRows) {
+        if (!UniformQ4K(m.data + r * m.RowBytes(), std::min(kRows, end - r),
+                        m.cols / kGroupSize))
+          uniform = false;
+      }
+    });
+  }
+  workers.clear();
+  return uniform;
+}
+
 /// Lays arrays out back to back; with a null base it only measures.
 class Arena {
 public:
@@ -76,7 +98,8 @@ public:
   }
   /// A GGUF matrix in GroupRows order, for ProjectGgml.
   /// For Q4_K and Q5_K, splits the 16-byte block headers into `out.meta` and
-  /// the 128-/160-byte payloads into `out.data` (zero extra memory).
+  /// the 128-/160-byte payloads into `out.data` (zero extra memory). Q4_K with
+  /// one scale and minimum per block becomes kQ4_KUniform.
   DeviceGgml Add(const GgmlMatrix& m) {
     DeviceGgml out{.rows = m.rows, .cols = m.cols, .kind = KindOf(m.type)};
     if (GgmlRowBytes(out.kind, m.cols) != m.RowBytes())
@@ -84,10 +107,14 @@ public:
     const std::size_t units = m.cols / kGroupSize;
     const std::size_t unit = GgmlRowBytes(out.kind, kGroupSize);
     if (out.kind == GgmlKind::kQ4_K || out.kind == GgmlKind::kQ5_K) {
+      const bool uniform = out.kind == GgmlKind::kQ4_K && IsUniformQ4K(m);
+      if (uniform)
+        out.kind = GgmlKind::kQ4_KUniform;
       constexpr std::size_t kHdr = 16;
       const std::size_t payload = unit - kHdr;
+      const std::size_t meta = uniform ? 2 * sizeof(float) : kHdr;
       const std::size_t p_bytes = std::size_t{m.rows} * units * payload;
-      const std::size_t h_bytes = std::size_t{m.rows} * units * kHdr;
+      const std::size_t h_bytes = std::size_t{m.rows} * units * meta;
       std::uint8_t* const p_at = base_ == nullptr ? nullptr : base_ + size_;
       size_ += (p_bytes + 255) / 256 * 256;
       std::uint8_t* const h_at = base_ == nullptr ? nullptr : base_ + size_;
@@ -95,7 +122,7 @@ public:
       if (p_at != nullptr) {
         const std::size_t row_bytes = units * unit;
         const std::size_t p_row = units * payload;
-        const std::size_t h_row = units * kHdr;
+        const std::size_t h_row = units * meta;
         constexpr std::size_t kThreads = 16;
         const std::size_t share =
             std::max<std::size_t>(
@@ -110,10 +137,16 @@ public:
             std::vector<std::jthread> workers;
             for (std::size_t r = 0; r < rows; r += share) {
               workers.emplace_back([=, &hdr_stage, this] {
-                GroupSplitRows(m.data + (first + r) * row_bytes,
-                               stage_.data() + r * p_row,
-                               hdr_stage.data() + r * h_row,
-                               std::min(share, rows - r), units, unit, kHdr);
+                const std::uint8_t* const from =
+                    m.data + (first + r) * row_bytes;
+                std::uint8_t* const to = stage_.data() + r * p_row;
+                std::uint8_t* const to_meta = hdr_stage.data() + r * h_row;
+                const std::size_t count = std::min(share, rows - r);
+                if (uniform)
+                  GroupUniformRows(from, to, reinterpret_cast<float*>(to_meta),
+                                   count, units);
+                else
+                  GroupSplitRows(from, to, to_meta, count, units, unit, kHdr);
               });
             }
           }

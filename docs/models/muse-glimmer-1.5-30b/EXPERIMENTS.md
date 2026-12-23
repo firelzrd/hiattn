@@ -31,6 +31,7 @@ One section per experiment, kept or not. Measurements are on Strix Halo
 | E24 | Prompt lookup speculation (`<gufo/ext/prompt_lookup.hpp>`) before DFlash2 | file-edit +8.0% greedy / +12.3% sampled with drafter (+601% / +551% without); C++ refactor +2.8% / +4.8%; all replies identical | retained |
 | E25 | 32 shared rows and drafts of eight sessions in one pass | four requests at once: INT4 code 81.0 → 98.3, prose 53.1 → 67.7 tok/s; `UD-IQ4_XS` 42.8 → 46.7 and 34.3 → 36.8; more than four no longer fail | retained |
 | E26 | Two-tile GGUF kernels within 192 VGPRs and 32 KB of LDS; the GGUF draft head once for all sessions | `UD-IQ4_XS`: 32 rows 115.5 → 95 ms, a draft for four 36.7 → 26 ms; four requests at once +12% on 0.2.0; one row +0.3 ms | retained |
+| E27 | Prefill kernels unpack weights after they arrive; 8-byte headers for uniform `Q4_K` | 2,048 tokens: `UD-Q4_K_XL` 4,644 → 4,015 ms, `UD-IQ4_XS` 4,710 → 4,173 ms, INT4 2,627 → 2,595 ms; the same bits | retained |
 | E28 | GGUF drafter: rotary pairs of half-split rows, not interleaved ones | accepted drafts as with INT4; served code +50% (`UD-Q4_K_XL`) and +66% (`UD-IQ4_XS`), prose +24% and +25% | retained |
 
 ## E1: INT8 activations in the drafter
@@ -687,6 +688,46 @@ the same Gufo, tok/s of all requests, 0.2.0 → E26. Replies are the same:
 
 INT4 is as in E25. The four prompts, read one after another, take 2 of the 8
 seconds of such a run.
+
+## E27: weights decoded after they arrive, and 8-byte `Q4_K` headers
+
+December 23, 2026, on the pinned Gufo `6162ae2b`. No result changes, to the bit.
+
+**Deferred decoding.** The prefill kernels keep two steps in LDS and load a third
+while they multiply. They also unpacked that third step at once: scales from FP16,
+nibbles, `IQ3_S` grid entries. Whatever uses a loaded value waits for it, so the
+products behind it waited too. The threads now keep the bytes as loaded and unpack
+them when they store them, a step later. Headers are read once per 256 columns
+instead of 8 times, and a payload's nibbles once for both halves.
+
+**Uniform `Q4_K`.** All 108,802,304 `Q4_K` blocks of `UD-Q4_K_XL`, and all of the
+GGUF drafter, have the same scale and the same minimum in their 8 sub-blocks: they
+are exports of Meta's INT4 weights, which have one of each per 256 columns. The idea
+of looking for this is from [libosmos](https://github.com/mrsirg97-rgb/libosmos).
+Such a matrix is uploaded with the two products `d * scale` and `-dmin * min` in FP32,
+which holds them exactly, instead of the 16-byte header: 136 bytes per block, not
+144. FP16 would not do: it holds 91% of the scales and 4% of the minimums.
+`UD-IQ4_XS` has no such matrix.
+
+`muse_glimmer_draft_probe MODEL DRAFT trace 0`, mean of two runs per arm, ABBA
+([output](artifacts/2026-12-23-loads/forwards.txt)):
+
+| | INT4 | `UD-Q4_K_XL` | `UD-IQ4_XS` |
+| --- | ---: | ---: | ---: |
+| Prefill, 2,048 tokens | 2,627 → 2,595 ms | 4,644 → 4,015 ms | 4,710 → 4,173 ms |
+| 1 row | 67.4 → 66.7 ms | 74.6 → 70.4 ms | 76.3 → 76.3 ms |
+| 16 rows | 70.5 → 70.0 ms | 79.3 → 74.0 ms | 81.8 → 81.1 ms |
+| 32 rows | 86.5 → 85.9 ms | 89.9 → 84.7 ms | 96.1 → 95.6 ms |
+| Draft | 11.4 → 11.3 ms | 12.5 → 11.9 ms | 12.5 → 12.1 ms |
+
+INT4 gains 1%: its kernels only converted a scale and an offset early. Runs of an arm
+are within 1% of each other.
+
+The logits of 1,024 tokens, read as a prompt and decoded 16 at a time, have the same
+hash before and after with all three models, and no width changes a result
+([output](artifacts/2026-12-23-loads/checks.txt)). Looking for uniform
+matrices reads the weights twice more: uploading `UD-Q4_K_XL` takes 1.3 s instead of
+0.9, and `UD-IQ4_XS` 1.1 s instead of 1.0.
 
 ## E28: the GGUF drafter's rotary pairs
 

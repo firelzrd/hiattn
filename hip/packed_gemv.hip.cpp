@@ -64,7 +64,9 @@ __global__ void __launch_bounds__(kThreads)
   const int x_row = tid / kTile;
   const int x_chunk = tid % kTile;
   uint4 x_next;
-  float2 scale_next = make_float2(0.0F, 0.0F);
+  // Converted when stored: doing it here would wait for the loads.
+  std::uint16_t scale_bits = 0;
+  std::uint16_t offset_bits = 0;
   float sum_next = 0.0F;
   const auto fetch = [&](int g) {
     x_next =
@@ -72,16 +74,17 @@ __global__ void __launch_bounds__(kThreads)
             ? x[std::size_t(x_row) * (cols / 16) + g * 2 * kChunks + x_chunk]
             : make_uint4(0, 0, 0, 0);
     if (tid < w.tall) {
-      const float scale = Half(w.scale[g * w.tall + tid]);
-      scale_next = make_float2(scale, scale * Half(w.offset[g * w.tall + tid]));
+      scale_bits = w.scale[g * w.tall + tid];
+      offset_bits = w.offset[g * w.tall + tid];
     }
     if (tid < rows)
       sum_next = x_sums[std::size_t(tid) * groups + g];
   };
   const auto commit = [&](int g) {
     s_x[g % 2][x_row][bank(x_row, x_chunk)] = x_next;
+    const float scale = Half(scale_bits);
     if (tid < static_cast<int>(kRowGroup))
-      s_scale[g % 2][tid] = scale_next;
+      s_scale[g % 2][tid] = make_float2(scale, scale * Half(offset_bits));
     if (tid < kTile)
       s_sum[g % 2][tid] = sum_next;
   };

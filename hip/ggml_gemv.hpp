@@ -24,6 +24,9 @@ enum class GgmlKind : std::uint8_t {
   kQ5_K,
   kQ6_K,
   kIQ4_XS,
+  /// kQ4_K whose blocks each have one scale and one minimum for all of their
+  /// 256 columns, as exports of Meta's INT4 weights do. Only for ProjectGgml.
+  kQ4_KUniform,
 };
 
 /// Bytes of a row of `cols` values; `cols` is a multiple of 256.
@@ -34,7 +37,9 @@ enum class GgmlKind : std::uint8_t {
 /// one contiguous stream; for `EmbedGgml`, rows are in file order.
 /// For Q4_K and Q5_K uploaded for `ProjectGgml`, `meta` holds the 16-byte
 /// headers in GroupRows order and `data` holds the remaining 128- or 160-byte
-/// quantized payloads in GroupRows order (zero extra memory).
+/// quantized payloads in GroupRows order (zero extra memory). For kQ4_KUniform,
+/// `meta` holds two FP32 values per block instead of the header: its scale and
+/// its negated minimum, which FP32 represents exactly.
 struct DeviceGgml {
   std::uint32_t rows{0};
   std::uint32_t cols{0};
@@ -50,6 +55,13 @@ void GroupSplitRows(const std::uint8_t* from, std::uint8_t* to_payload,
                     std::size_t units, std::size_t unit_bytes,
                     std::size_t hdr_bytes);
 
+/// Whether every kQ4_K block of [rows][units] has one scale and one minimum.
+[[nodiscard]] bool UniformQ4K(const std::uint8_t* blocks, std::size_t rows,
+                              std::size_t units);
+/// GroupSplitRows for kQ4_KUniform.
+void GroupUniformRows(const std::uint8_t* from, std::uint8_t* to_payload,
+                      float* to_scale_min, std::size_t rows, std::size_t units);
+
 /// One GGUF matrix to multiply by and where its result goes.
 struct GgmlProjection {
   DeviceGgml w;
@@ -63,6 +75,9 @@ struct Q8Activations {
   float* scales{nullptr};         ///< [rows][cols / 32]
   float* sums{nullptr};           ///< [rows][cols / 32]
 };
+
+/// Whether ProjectGgml reads the INT8 activations for this format, not `x`.
+[[nodiscard]] bool ReadsQ8(GgmlKind kind);
 
 /// y = x W^T for `rows` rows of FP32 activations x [rows][w.cols], giving
 /// y [rows][w.rows]. Up to 2 * kMaxGemvRows rows use one WMMA pass over the
