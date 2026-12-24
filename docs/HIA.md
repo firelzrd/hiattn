@@ -21,6 +21,9 @@ start builds the kernels with the `nvcc` of the image (`scripts/build_hia.sh`), 
 | `VLLM_HIA_TG` | `61440,768,4096,8` | generation: tokens from which it is used, chunks opened, clusters read, steps between two choices |
 | `VLLM_HIA_PP_MIN` | `24576` | tokens from which prompts use it; `0`: never |
 | `VLLM_HIA_PP_READ` | `384,1024` | prompts: chunks opened, clusters read, for every piece of 128 tokens |
+| `HIA_RAM` | `0` | GiB of RAM per GPU for the KV cache of the 13 layers, used when the VRAM is full (below) |
+| `HIA_RAM_KEEP` | `320` | blocks of VRAM that these layers leave to the others |
+| `HIA_RAM_POOL` | 128 + 128 per slot | blocks of VRAM for copies of what was read lately from RAM |
 | `IMAGES` | `4` | images per request; `0` does not load the vision tower and leaves 2 GiB more for the KV cache |
 | `UTIL` | `0.90` with HIA | HIA takes memory that vLLM does not plan for: leave room |
 
@@ -31,10 +34,10 @@ codes and scales are copied, not quantized again; the drafter stays INT4.
 
 ```sh
 python3 convert_q8.py muse-glimmer-1.5-30b-Q8_0.gguf models/INT4_DIR models/Q8_DIR      # needs the converted INT4 checkpoint
-MODEL_DIR=models/Q8_DIR IMAGES=0 HIA=1 ./scripts/start.sh
+MODEL_DIR=models/Q8_DIR IMAGES=0 HIA=1 HIA_SLOTS=1 HIA_RAM=3 MAXLEN=1048576 MAX_SEQS=4 ./scripts/start.sh
 ```
 
-The weights take about 5 GiB more per GPU than INT4, so that long contexts need `IMAGES=0`.
+The weights take about 5 GiB more per GPU than INT4, so that long contexts need `IMAGES=0` or `HIA_RAM` (below).
 
 ## How it works
 
@@ -46,9 +49,21 @@ The weights take about 5 GiB more per GPU than INT4, so that long contexts need 
   the cells of its chunk that are not read, in the same softmax.
 - Prompts choose for every piece of 128 tokens. The rows read are gathered for FlashAttention.
 
+## KV cache in RAM
+
+With `HIA_RAM=3` the KV cache is larger than the VRAM. Its blocks from a certain number on are host memory, mapped into the
+same address range, so that vLLM and the kernels use them like the others. Only the 13 layers with global attention get these
+blocks, once the VRAM is used up except for `HIA_RAM_KEEP` blocks; the other layers read all of their cells in every step.
+
+- Generation reads RAM only when a choice is made, every 8 steps, and for the cells after the last whole block.
+- The chunks opened lately stay in a pool in VRAM, so that a choice copies only what is new from RAM. The results are the
+  same, bit for bit, as without the pool (`tests/gpu_hia_ram.py`).
+- Full attention can read this memory too, but it reads all of it in every step: 402 ms per step at 119k tokens with all
+  cells of these layers in RAM, against 36 ms in VRAM.
+
 ## Results
 
-Two RTX 3090s with NVLink, speculative decoding, one run each. "Full" is `HIA=full`: the stock int8 kernel is much slower for
+Two RTX 3090s with NVLink, speculative decoding, measured. "Full" is `HIA=full`: the stock int8 kernel is much slower for
 verify steps (84.7 ms at about 100k tokens; the rewritten one 27 to 29 ms), so it would not be a fair baseline.
 
 | Tokens | Step, full | Step, HIA | Prompt, full | Prompt, HIA |
@@ -58,9 +73,35 @@ verify steps (84.7 ms at about 100k tokens; the rewritten one 27 to 29 ms), so i
 | 500k | 44.4 ms | 25.9 ms | 1,291 tokens/s | 2,387 tokens/s |
 | 1,039k | 67.8 ms | 27.1 ms | 800 tokens/s | 2,218 tokens/s |
 
-- Hidden codes: 60 of 60 at 250k and 500k in both. At 1,039k 58 with full attention, 60 with HIA; one run, not a sign that HIA is better.
+Q8 weights, step while listing codes. HIA with `HIA_RAM=3`; full attention with everything in VRAM, which needs
+`MAX_BATCHED=4096` and `UTIL=0.95` at 1,039k:
+
+| Tokens | Step, full | Step, HIA |
+|---|---|---|
+| 130k | 35.2 ms | 33.4 ms |
+| 261k | 41.1 ms | 33.5 ms |
+| 523k | 52.8 ms | 34.4 ms |
+| 785k | 64.2 ms | 38.8 ms |
+| 1,039k | 75.7 ms | 40.7 ms |
+
+| Section of the prompt | Full | HIA |
+|---|---|---|
+| 0 to 131k | 1,747 tokens/s | 1,669 tokens/s |
+| 131k to 262k | 1,273 tokens/s | 1,548 tokens/s |
+| 262k to 524k | 913 tokens/s | 1,475 tokens/s |
+| 524k to 786k | 658 tokens/s | 1,379 tokens/s |
+| 786k to 1,039k | 520 tokens/s | 1,273 tokens/s |
+
+The whole prompt of 1,039k tokens took 1,353 s with full attention and 739 s with HIA. Codes 58 of 60 and 60 of 60, quotes 39 of 39 and 40 of 40.
+
+INT4 and in general:
+
+- Hidden codes: 60 of 60 at 250k and 500k in both. At 1,039k 58 with full attention, 60 with HIA; a difference this small is not a sign that HIA is better.
 - Four requests about different texts of 108k tokens: 298 -> 321 tokens/s in total for lists of codes, 138 -> 159 for prose,
   all 80 codes right (mean of two runs).
+- Q8, four different texts of 107k tokens: 115.5 ms per step and 175 tokens/s in total for lists of codes with all cells of the 13
+  layers in RAM, 104.4 ms and 195 tokens/s with the VRAM used first; 80 of 80 codes in both. Random starts: 530 of 530.
+- Q8, a new text of 98k tokens read while two requests generate: 65.9 s, alone 61.0 s (full attention 67.9 s and 62.9 s).
 - The first question after a prompt is slower (35 to 38 ms per step at 1M) because the summaries are made then.
 - These numbers are from before the summaries became int8. After that change the component tests gave the same errors.
 - Memory of the summaries at 1,039k tokens: 569 MiB per request and GPU. The tables take about 10 MB per slot and layer at 262,144 tokens.
@@ -68,13 +109,15 @@ verify steps (84.7 ms at about 100k tokens; the rewritten one 27 to 29 ms), so i
 ## Limits
 
 - Only for this model and recipe: 16 query heads per KV head on each GPU, 128 dimensions per head, int8 per token and head.
-- A step that also reads a prompt uses full attention for generation. Prompts use HIA when a step reads only one.
+- Requests beyond `HIA_SLOTS` generate with full attention. While a long prompt is read, the other requests get a few tokens per
+  step of up to `MAX_BATCHED` prompt tokens: with Q8 they paused for up to 5.6 s.
 - The output is an approximation, and depends on when a choice was made: the same request can give another text.
 - The settings were chosen on this model. HIA starts at fixed lengths, which are not measured at the start.
 
 ## Tests
 
-`bench/hia/`: `many.py` (requests at once), `stress.py` (random starts, different texts; finds mix-ups) and `long.py` (up to
+`bench/hia/`: `many.py` (requests at once), `stress.py` (random starts, different texts; finds mix-ups),
+`overlap.py` (a new text is read while two requests generate) and `long.py` (up to
 1M). They ask for codes hidden in a long text of your own, for example a few books joined. They switch the settings of the
 running server through files:
 

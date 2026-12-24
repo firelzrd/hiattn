@@ -767,6 +767,30 @@ class TritonAttentionImpl(AttentionImpl):
                 1 + self.sliding_window[0] if self.sliding_window[0] >= 0 else 0,
             )
             return output
+        if (
+            GATTN_PP
+            and self._kv_quant_mode == KVQuantMode.INT8_PER_TOKEN_HEAD
+            and mm_prefix_range_tensor is None
+            and attn_metadata.rswa_prefix_lens is None
+            and output_scale is None
+            and attn_metadata.causal is True
+            and query.dtype == torch.bfloat16
+            and output.dtype == torch.bfloat16
+            and gattn.mixed(
+                self,
+                query[:num_actual_tokens],
+                key_cache,
+                value_cache,
+                output[:num_actual_tokens],
+                k_scale_cache,
+                v_scale_cache,
+                block_table,
+                cu_seqlens_q,
+                seqused_k,
+                self.scale,
+            )
+        ):
+            return output
 
         unified_attention(
             q=query[:num_actual_tokens],

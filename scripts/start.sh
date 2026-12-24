@@ -47,6 +47,10 @@
 #                     reading everything (the baseline HIA is compared with); 0 = as without HIA.
 #                     Needs KV=int8_per_token_head and ATTN_BACKEND=TRITON_ATTN (the fast tier)
 #   HIA_SLOTS [4]     requests that can use HIA while generating at the same time
+#   HIA_RAM [0]       GiB of RAM per GPU for the KV cache of the layers with global attention, used when the VRAM
+#                     is full. The text that fits grows; without HIA, reading it would be very slow
+#   HIA_RAM_KEEP [320]  blocks of VRAM that those layers leave to the others
+#   HIA_RAM_POOL []   blocks of VRAM for copies of what was read lately from RAM; empty = 128 + 128 per slot
 #   IMAGES [4]        most images per request; 0 = the vision tower is not loaded, which leaves 2 GiB more
 #   HIA_CTL []        a directory with the files "tokens" and "prompts", which change the settings of a
 #                     running server (for bench/hia)
@@ -167,6 +171,9 @@ if [ "$HIA" != "0" ]; then
   if [ "$HIA" = "1" ]; then
     HIA_ARGS+=(-e VLLM_HIA_PP_MIN="${VLLM_HIA_PP_MIN:-24576}" -e VLLM_HIA_PP_READ="${VLLM_HIA_PP_READ:-384,1024}"
                -e VLLM_HIA_TG="${VLLM_HIA_TG:-61440,768,4096,8}" -e VLLM_HIA_TG_SLOTS="${HIA_SLOTS:-4}")
+    if [ "${HIA_RAM:-0}" != "0" ]; then
+      HIA_ARGS+=(-v "$D/overlay/hia/hia_ram.py":"$V/v1/core/hia_ram.py":ro -e VLLM_HIA_RAM="$HIA_RAM" -e VLLM_HIA_RAM_KEEP="${HIA_RAM_KEEP:-320}" -e VLLM_HIA_RAM_POOL="${HIA_RAM_POOL:-}")
+    fi
     if [ -n "${HIA_CTL:-}" ]; then
       HIA_ARGS+=(-v "$(cd "$HIA_CTL" && pwd)":/ctl:ro -e VLLM_HIA_TG_CTL=/ctl/tokens -e VLLM_HIA_CTL=/ctl/prompts)
       ARGS+=(--enable-prompt-tokens-details)      # bench/hia checks that a kept KV cache is found again

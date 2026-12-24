@@ -1,0 +1,48 @@
+# HIA with the pool for blocks in RAM (overlay/hia/hia.py, Pool) must give exactly what direct reads give, also after blocks were written
+# again. A random cache; "RAM" is only a block number here. Run inside the image with overlay/hia mounted and VLLM_GATTN_LIB set.
+import os, types, torch
+os.environ.update(VLLM_HIA_PP_MIN="4096", VLLM_HIA_PP_READ="48,128", VLLM_HIA_TG="4096,64,256,8", VLLM_HIA_TG_SLOTS="2", VLLM_HIA_TG_LAYERS="1", VLLM_HIA_RAM_POOL="96")
+from vllm.v1.attention.ops import gattn, hia, hia_gen
+from vllm.v1.core import hia_ram
+from vllm.vllm_flash_attn import flash_attn_varlen_func as flash
+torch.set_grad_enabled(False); torch.manual_seed(0); d = "cuda:0"; bs, N, cells, T = 448, 400, 60000, 1000
+room = torch.zeros(N * 131072, dtype=torch.int8, device=d)      # as in vLLM: 448 cells of 264 bytes, and room up to the next block
+raw = room.as_strided((N, bs, 2, 132), (131072, 264, 132, 1)); f = room.view(torch.float32).as_strided((N, bs, 2, 33), (32768, 66, 33, 1))
+topics = torch.randn(200, 128, device=d)
+def write(blocks):                                         # keys in runs about the same thing, so that the choices differ between the rows
+    n = len(blocks) * bs; K = topics[torch.randint(200, (n // 16,), device=d)].repeat_interleave(16, 0) + 0.5 * torch.randn(n, 128, device=d); V = torch.randn(n, 128, device=d)
+    for i, x in enumerate((K, V)):
+        c, s = hia.int8(x); raw[blocks, :, i, :128] = c.view(-1, bs, 128); f[blocks, :, i, 32] = s.view(-1, bs)
+k, v = raw[:, :, :1], raw[:, :, 1:]; ks, vs = f[:, :, :1, 32], f[:, :, 1:, 32]
+free = torch.cat([torch.arange(1, 104), torch.arange(200, N)]).to(d); order = free[torch.randperm(len(free), device=d)[: cells // bs + 1]];     # 104 to 199: the pool
+table = order.int()[None]; write(order)
+q = (topics[torch.randint(200, (T, 16), device=d)] * 0.6 + torch.randn(T, 16, 128, device=d)).to(torch.bfloat16)
+hia_gen.reset(torch.device(d), 1); hia_gen.layer(k, v, ks, vs, table, None, 0.1); L = next(iter(hia_gen._layers.values()))
+def run(first, n, rows, clear=True):
+    hia_ram.first = first
+    if clear: hia._index.clear(); L.index[0] = L.whole[0] = None
+    out = torch.zeros_like(q[:rows]); hia.prompt(q[:rows], hia.Cache(k, v, ks, vs, table[0]), out, n, 0.1, flash); hia_gen.keep(k, q[:rows], 0); L.sel.zero_(); L.bias.zero_()
+    a = hia_gen.choose(L, n); return out, L.sel[0].clone(), L.bias[0].clone(), a
+def same(a, b): return [bool((x == y).all()) if torch.is_tensor(x) else x == y for x, y in zip(a, b)]
+def check(name, n, rows, clear=True):
+    hia_ram.first = 0; assert all(same(run(0, n, rows, clear), run(0, n, rows, clear))), "two direct runs differ"
+    a = run(0, n, rows, clear); assert a[0].isfinite().all() and a[0].abs().sum() > 0 and a[1].any()
+    b = run(200, n, rows, clear); p = next(iter(hia._pools.values())); s = same(a, b); print(name, s, "last load: %d chunks from RAM, pool in use %d of %d" % (p.reads, (p.owner >= 0).sum(), p.n)); assert all(s), name
+    o = p.owner[p.owner >= 0]; assert len(o.unique()) == len(o) and (p.where[o] == (p.owner >= 0).nonzero()[:, 0]).all() and p.held == 0
+check("first", cells, T); check("again", cells, T); check("few rows", cells, 20); check("shorter", cells - 9000, T)
+write(order[:60]); check("blocks written again", cells, T); write(order[100:]); check("the newest blocks written again", cells, T, clear=False)
+table[0] = table[0][torch.randperm(table.shape[1], device=d)]; check("another order, the index kept", cells, T, clear=False)
+hia_ram.POOL = 8; hia._pools.clear(); check("a pool that is too small", cells, T)
+# a step with rows of a generation, a prompt, and two more generations: the same as each by itself
+hia_ram.first = 200; hia_ram.POOL = 96; hia._pools.clear(); hia._index.clear(); L.saved.clear(); impl = types.SimpleNamespace(sliding_window=(-1, -1), num_heads=16, num_kv_heads=1, head_size=128, sinks=None, alibi_slopes=None, logits_soft_cap=0, chunk_lookback=-1)
+tabs = torch.stack([table[0], table[0].roll(3), table[0].roll(7), table[0].roll(11)]); size, lens = [6, 900, 5, 16], [30000, cells, 50000, 20000]; at = [0]
+for x in size: at.append(at[-1] + x)
+hia_gen.parts = [(at[i], at[i + 1], lens[i], i == 1, "r%d" % i) for i in range(4)]; qs = q[: at[-1]]; out = torch.zeros_like(qs); starts, ln = torch.tensor(at, dtype=torch.int32, device=d), torch.tensor(lens, dtype=torch.int32, device=d)
+assert gattn.mixed(impl, qs, k, v, out, ks, vs, tabs, starts, ln, 0.1); assert L.saved == {0, 1, 2, 3}, L.saved
+for s in (0, 1): n = size[s]; assert (L.q[s][: min(n, 16)] == (qs[at[s]: at[s + 1]].flip(0) if s else qs[: n])[:16]).all(), "queries of sequence %d" % s
+for s in range(4):
+    a, b = at[s], at[s + 1]; one = torch.zeros_like(qs[a:b]); z = torch.tensor([0, b - a], dtype=torch.int32, device=d)
+    if s == 1: hia._index.clear(); hia_gen.parts = None; gattn.prompt(qs[a:b], k, v, one, ks, vs, tabs[s: s + 1], z, lens[s], 0.1, 0)
+    else: gattn.run(qs[a:b], k, v, one, ks, vs, tabs[s: s + 1], z, ln[s: s + 1], 0.1, 0)
+    e = ((one.float() - out[a:b].float()).norm() / one.float().norm()).item(); print("sequence %d of a mixed step: difference %.1e" % (s, e)); assert e < 5e-3
+print("ok")

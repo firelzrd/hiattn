@@ -27,7 +27,7 @@ def usable(impl, rows, max_query_len, causal):
     """INT8 per token and head, 16 query heads per KV head, heads of 128, plain causal or windowed attention."""
     return (rows <= MAX_ROWS and max_query_len <= 16 and causal is True and impl.num_heads == 16 * impl.num_kv_heads and impl.head_size == 128
             and impl.sinks is None and impl.alibi_slopes is None and not impl.logits_soft_cap and impl.chunk_lookback < 0)
-def run(q, k, v, out, ks, vs, table, starts, lens, scale, window):
+def run(q, k, v, out, ks, vs, table, starts, lens, scale, window, first=0):        # first: the place in the step of the first of these sequences
     global _lib
     if _lib is None:
         _lib = load(os.environ["VLLM_GATTN_LIB"])
@@ -42,6 +42,8 @@ def run(q, k, v, out, ks, vs, table, starts, lens, scale, window):
     elif k.shape[2] == 1:
         from vllm.v1.attention.ops import hia_gen
         hia = hia_gen.layer(k, v, ks, vs, table, lens, scale)
+        if hia: hia_gen._layers[k.data_ptr()].saved.update(range(first, first + lens.shape[0]))          # the kernel keeps their queries
+        if hia and first: hia = (hia[0] + 16 * first, *hia[1:3], hia[3] + first * 65536, hia[4] - first, hia[5]) if first < hia[4] else None
     attention(_lib, q, k, v, out, ks, vs, table, starts, lens, scale, part, segs, window, hia)
 
 _wide = None
@@ -56,16 +58,33 @@ def dump(q, ko, vo, n, scale):
     torch.save(dict(q=q.cpu(), k=ko.cpu(), v=vo.cpu(), scale=scale), f"{d}/r{r}_g{_dumped}.pt")
     _dumped += 1
 def prompt_usable(impl, rows, seqs, causal):
-    return seqs == 1 and rows > 64 and causal is True and impl.head_size == 128 and impl.sinks is None and impl.alibi_slopes is None and not impl.logits_soft_cap and impl.chunk_lookback < 0
+    # vLLM's kernel is good for a few rows, but each of its heads reads the cache by itself: with HIA it is not used for global attention
+    from vllm.v1.attention.ops import hia
+    few = 0 if impl.sliding_window[0] < 0 and (hia.MIN > 0 or hia.CTL) else 64
+    return seqs == 1 and rows > few and causal is True and impl.head_size == 128 and impl.sinks is None and impl.alibi_slopes is None and not impl.logits_soft_cap and impl.chunk_lookback < 0
 def wide(n, H, device):                  # room for n cells in bf16, in steps of 32k cells; one buffer for all layers
     global _wide
     if _wide is None or _wide.shape[1] < n * H * 128:
         _wide = None; torch.cuda.empty_cache()      # or every size it had stays reserved
         _wide = torch.empty(2, (n + 32767) // 32768 * 32768 * H * 128, dtype=torch.bfloat16, device=device)
     return (_wide[i, : n * H * 128].view(n, H, 128) for i in (0, 1))
-def cells(L, n, seq=0):                  # the first n keys and values of a sequence, a layer of hia_gen
-    ko, vo = wide(n, 1, L.k.device); expand(_lib, L.k, L.k, L.v, L.ks, L.vs, L.table[seq:], ko, vo, 0, n); return ko[:, 0], vo[:, 0]
-def prompt(q, k, v, out, ks, vs, table, starts, cells, scale, window):
+def mixed(impl, q, k, v, out, ks, vs, table, starts, lens, scale):
+    """Global attention of a step with a prompt and other sequences: each prompt by itself, the rows of the others together. False: not done."""
+    from vllm.v1.attention.ops import hia_gen
+    parts = hia_gen.parts
+    if impl.sliding_window[0] >= 0 or parts is None or len(parts) != lens.shape[0] or parts[-1][1] != q.shape[0] or not usable(impl, 1, 1, True): return False
+    few = lambda p: not p[3] and p[1] - p[0] <= 16
+    if sum(p[1] - p[0] for p in parts if few(p)) > MAX_ROWS: return False
+    s = 0
+    while s < len(parts):
+        a, b, cells, _, req = parts[s]; e = s + 1
+        if few(parts[s]):
+            while e < len(parts) and few(parts[e]): e += 1
+            b = parts[e - 1][1]; run(q[a:b], k, v, out[a:b], ks, vs, table[s:e], starts[s: e + 1] - starts[s], lens[s:e], scale, 0, s)
+        else: prompt(q[a:b], k, v, out[a:b], ks, vs, table[s:e], starts[s: e + 1] - starts[s], cells, scale, 0, s)
+        s = e
+    return True
+def prompt(q, k, v, out, ks, vs, table, starts, cells, scale, window, s=0):
     """A piece of one prompt: the keys and values it sees are expanded to bf16 and read by FlashAttention."""
     global _lib
     from vllm.v1.attention.ops import hia
@@ -75,11 +94,12 @@ def prompt(q, k, v, out, ks, vs, table, starts, cells, scale, window):
     T, H = q.shape[0], k.shape[2]
     lo = max(0, cells - T + 1 - window) if window else 0
     n = cells - lo
+    if hia.usable(n, T, window, H) and not DUMP:
+        from vllm.v1.attention.ops import hia_gen
+        hia_gen.keep(k, q, s); return hia.prompt(q, hia.Cache(k, v, ks, vs, table[0]), out, n, scale, flash_attn_varlen_func, req=hia_gen.parts[s][4] if hia_gen.parts else None)
     ko, vo = wide(n, H, q.device)
     expand(_lib, q, k, v, ks, vs, table, ko, vo, lo, n)
     if DUMP and not window and T >= 2048:
         dump(q, ko, vo, n, scale)
-    if hia.usable(n, T, window, H):
-        return hia.prompt(q, ko[:, 0], vo[:, 0], out, table[0], ks[:, :, 0], n, scale, k.data_ptr(), flash_attn_varlen_func)
     flash_attn_varlen_func(q=q, k=ko, v=vo, out=out, cu_seqlens_q=starts, max_seqlen_q=T, cu_seqlens_k=torch.tensor([0, n], dtype=torch.int32).to(q.device, non_blocking=True),
                            max_seqlen_k=n, softmax_scale=scale, causal=True, window_size=[window - 1, 0] if window else [-1, -1], softcap=0.0, fa_version=2)

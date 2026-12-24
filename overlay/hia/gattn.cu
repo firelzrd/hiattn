@@ -326,13 +326,14 @@ extern "C" int g_scan_run(const sargs * A, void * stream) {
 // from lo on. WIDE numbers per row: 128 and the bias, spread over the others.
 #define WIDE 160
 struct rargs {
-    const uint16_t * K, * V;     // bf16 [cells][128]
+    const int8_t * k, * v; const float * ks, * vs; const int * table;       // the cache, as in gargs, one KV head
+    long long kb, kslot, sb, sslot;
     const int8_t * mean;         // [chunks][SEL_BYTES]: key, its scale, value, its scale
     const float * bias;          // [pieces][chunks], for one of the added dimensions
     const long long * clusters;  // [pieces][R]
     const int * at;              // [pieces + 1] first row of each piece
     uint16_t * ko, * vo;
-    int pieces, chunks, R, lo, total;
+    int pieces, chunks, R, lo, total, bs;
 };
 __global__ void g_rows(const rargs A) {
     for (long long i = blockIdx.x * (long long) blockDim.x + threadIdx.x; i < (long long) A.total * (WIDE / 4); i += (long long) gridDim.x * blockDim.x) {
@@ -347,7 +348,9 @@ __global__ void g_rows(const rargs A) {
             } else { const uint32_t b = to_bf(A.bias[(long long) p * A.chunks + r]); k.x = k.y = b | b << 16; }
         } else if (d < DIM) {
             const int c = r - A.chunks; const long long cell = c < A.R * 8 ? A.clusters[(long long) p * A.R + c / 8] * 8 + c % 8 : A.lo + (c - A.R * 8);
-            k = *(const uint2 *)(A.K + cell * DIM + d); v = *(const uint2 *)(A.V + cell * DIM + d);
+            const int b = A.table[cell / A.bs], sl = (int)(cell % A.bs); const float s = A.ks[b * A.sb + sl * A.sslot], t = A.vs[b * A.sb + sl * A.sslot];
+            const uint32_t x = *(const uint32_t *)(A.k + b * A.kb + sl * A.kslot + d), y = *(const uint32_t *)(A.v + b * A.kb + sl * A.kslot + d);
+            k = make_uint2(TWO(x, s, 0), TWO(x, s, 16)); v = make_uint2(TWO(y, t, 0), TWO(y, t, 16));
         }
         *(uint2 *)(A.ko + (long long) row * WIDE + d) = k; *(uint2 *)(A.vo + (long long) row * WIDE + d) = v;
     }

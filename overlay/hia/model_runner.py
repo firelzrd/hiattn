@@ -2184,7 +2184,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             model_output = self.cudagraph_manager.run_fullgraph(batch_desc)
         else:
             # For piecewise and eager mode, just call model().
-            hia_gen.off()
+            hia_gen.before_step(self, input_batch, dummy_run, graph=False)
             batch_descriptor = BatchDescriptor(
                 num_tokens=input_batch.num_tokens_after_padding,
                 num_active_loras=batch_desc.num_active_loras,
