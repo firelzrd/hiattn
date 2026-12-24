@@ -164,6 +164,7 @@ if [ "$HIA" != "0" ]; then
     -v "$D/overlay/hia/gattn.py":"$V/v1/attention/ops/gattn.py":ro
     -v "$D/overlay/hia/hia.py":"$V/v1/attention/ops/hia.py":ro
     -v "$D/overlay/hia/hia_gen.py":"$V/v1/attention/ops/hia_gen.py":ro
+    -v "$D/overlay/hia/hia_ram.py":"$V/v1/core/hia_ram.py":ro
     -v "$D/overlay/hia/triton_attn.py":"$V/v1/attention/backends/triton_attn.py":ro
     -v "$D/overlay/hia/model_runner.py":"$V/v1/worker/gpu/model_runner.py":ro
     -v "$D/cache/hia":/hialib:ro -e VLLM_GATTN_LIB=/hialib/libgattn.so
@@ -173,7 +174,7 @@ if [ "$HIA" != "0" ]; then
     HIA_ARGS+=(-e VLLM_HIA_PP_MIN="${VLLM_HIA_PP_MIN:-24576}" -e VLLM_HIA_PP_READ="${VLLM_HIA_PP_READ:-384,1024}"
                -e VLLM_HIA_TG="${VLLM_HIA_TG:-61440,768,4096,8}" -e VLLM_HIA_TG_SLOTS="${HIA_SLOTS:-4}")
     if [ "${HIA_RAM:-0}" != "0" ]; then
-      HIA_ARGS+=(-v "$D/overlay/hia/hia_ram.py":"$V/v1/core/hia_ram.py":ro -e VLLM_HIA_RAM="$HIA_RAM" -e VLLM_HIA_RAM_KEEP="${HIA_RAM_KEEP:-320}" -e VLLM_HIA_RAM_POOL="${HIA_RAM_POOL:-}")
+      HIA_ARGS+=(-e VLLM_HIA_RAM="$HIA_RAM" -e VLLM_HIA_RAM_KEEP="${HIA_RAM_KEEP:-320}" -e VLLM_HIA_RAM_POOL="${HIA_RAM_POOL:-}")
     fi
     if [ -n "${HIA_CTL:-}" ]; then
       HIA_ARGS+=(-v "$(cd "$HIA_CTL" && pwd)":/ctl:ro -e VLLM_HIA_TG_CTL=/ctl/tokens -e VLLM_HIA_CTL=/ctl/prompts)
