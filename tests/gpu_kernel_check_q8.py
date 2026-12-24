@@ -9,7 +9,7 @@ for N, K in ((9984 * 2, 6656), (6656, 9984), (2304, 6656), (6656, 2048), (101024
     s = (torch.rand(N, K // 32, device='cuda', generator=g) * 1e-3 + 1e-4).half()
     qw = torch.randint(0, 256, (N, K // 2), dtype=torch.uint8, device='cuda', generator=g)
     ws = torch.rand(K // 256, N, device='cuda').half() * 1e-2; wo = ws * 0 - 7.5
-    for M in (1, 16, 64, 200, 2048):
+    for M in (1, 16, 64, 200, 2048, 8192):
         if N > 50000 and M > 64: continue
         x = torch.randn(M, K, device='cuda', generator=g).bfloat16(); y = k8.gemm_q8(x, q, s)
         n = slice(0, min(N, 4096)); r = x.double() @ k8.ref_weight(q[n], s[n]).double().T
