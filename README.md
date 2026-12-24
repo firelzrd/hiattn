@@ -1,0 +1,81 @@
+# hiattn: HIA (Hierarchical Indexed Attention)
+
+[Paper (English, PDF)](https://github.com/firelzrd/hiattn/releases/latest/download/hia_en.pdf) | [Paper (Japanese, PDF)](https://github.com/firelzrd/hiattn/releases/latest/download/hia_ja.pdf) | [Models (Hugging Face)](https://huggingface.co/collections/firelzrd/hia-hierarchical-indexed-attention-6b274da0021e7a0c44bd673e) | [All results](docs/results.md)
+
+HIA makes long contexts faster in LLM inference engines, on NVIDIA and AMD GPUs, with no training and no conversion of the model. Full attention reads every cell of the KV cache for every token. HIA keeps an index of the older cells, reads exactly only the cells that matter for the token, and lets summaries stand in for the rest, in the same softmax. In llama.cpp, QEngine and vLLM, older cells can also be in RAM when VRAM runs short.
+
+HIA is a method, not one program. This repository holds an implementation for each of four engines, one per branch. This branch is only the entrance and has no code:
+
+| Branch | Engine | GPUs | Models | Several conversations at once |
+|---|---|---|---|---|
+| [`hia-llama`](https://github.com/firelzrd/hiattn/tree/hia-llama) | [llama.cpp](https://github.com/ggml-org/llama.cpp) | NVIDIA (CUDA), AMD (HIP, tested on a Radeon 8060S) | models with full-attention layers, 128 dimensions per head and 3 to 8 query heads per key head; no per-model code | no: full attention is used |
+| [`hia-qengine`](https://github.com/firelzrd/hiattn/tree/hia-qengine) | [QEngine](https://github.com/bpx03/QEngine) | NVIDIA, tested on two RTX 3090s | Inkling-2-Mini | yes |
+| [`hia-vllm`](https://github.com/firelzrd/hiattn/tree/hia-vllm) | [vLLM](https://github.com/vllm-project/vllm), through the recipe [Muse-Glimmer-1.5-30B-vLLM-2x-RTX3090](https://github.com/tonyd2wild/Muse-Glimmer-1.5-30B-vLLM-2x-RTX3090) | NVIDIA, tested on two RTX 3090s | Muse-Glimmer-1.5-30B | yes, four by default |
+| [`hia-gufo`](https://github.com/firelzrd/hiattn/tree/hia-gufo) | [Gufo](https://github.com/gufo-org/gufo), through its [Muse Glimmer extension](https://github.com/franzmoca/muse-glimmer-gufo-extension) | AMD, tested on a Radeon 8060S | Muse-Glimmer-1.5-30B | yes |
+
+HIA is off by default in all of them.
+
+## Results at a glance
+
+How many times as fast as full attention, on a long context. The rows differ in model, length and hardware, so compare each with its own full attention, not the engines with each other.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/hia-charts/speed-dark.png">
+  <img alt="Speed of HIA against full attention. Generation: llama.cpp on an RTX 3090 2.8x, on a Radeon 8060S 1.8x, QEngine 2.5x, vLLM 2.5x, Gufo 1.3x. Reading the prompt: 2.4x, 1.7x, 1.9x, 2.8x, 1.5x." src="docs/hia-charts/speed-light.png">
+</picture>
+
+All values are measured. Full attention is the fastest variant that fits. The conditions and all numbers are in [docs/results.md](docs/results.md).
+
+The gain grows with the context, because HIA slows down much less than full attention:
+
+![Generation speed from 100k to a million tokens in llama.cpp, QEngine and vLLM: HIA slows down much less than full attention, which at a million tokens is 2.5 to 13 times slower or does not fit](docs/hia-charts/length.png)
+
+In the llama.cpp panels full attention has an 8-bit cache, because a 16-bit one does not fit at a million tokens. Where it fits, full attention on Qwen2.5-7B is faster with it: see the table in [docs/results.md](docs/results.md).
+
+In llama.cpp (CUDA), QEngine and vLLM, HIA can also keep older cells of the KV cache in RAM. With it, vLLM runs the 8-bit weights of Muse-Glimmer-1.5-30B at a million tokens at 40.7 ms per step, against 75.7 ms with full attention. For llama.cpp and QEngine:
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/hia-charts/vram-dark.png">
+  <img alt="Peak VRAM per GPU with the whole KV cache in VRAM and with older cells in RAM: Qwen4 in llama.cpp 18.2 and 12.4 GB, Qwen2.5-7B in llama.cpp 13.6 and 8.0 GB, Inkling-2-Mini in QEngine 23.3 and 19.7 GB." src="docs/hia-charts/vram-light.png">
+</picture>
+
+## Does it change the answers?
+
+HIA is an approximation, so replies can differ from those with full attention. In our tests the quality stayed nearly the same:
+
+| Hidden codes found | Context | Full attention | HIA |
+|---|---|---|---|
+| Qwen2.5-7B, llama.cpp | 256k | 120/120 | 119/120 |
+| Qwen2.5-14B, llama.cpp | 256k | 118/120 | 118/120 |
+| Inkling-2-Mini, llama.cpp | 256k | 160/160 | 160/160 |
+| Inkling-2-Mini, QEngine | 520k | 40/40 | 40/40 |
+| Muse-Glimmer-1.5-30B, vLLM, INT4 | 1,039k | 58/60 | 60/60 |
+| Muse-Glimmer-1.5-30B, vLLM, 8-bit | 1,039k | 58/60 | 60/60 |
+| Muse-Glimmer-1.5-30B, Gufo | 241k | 60/60 | 60/60 |
+
+- HIA does not extend what a model can do: at about 1M tokens Qwen2.5-7B finds no code in llama.cpp, with or without HIA (0/40).
+- Short contexts are left to full attention. llama.cpp and QEngine measure at startup from which length HIA is faster. vLLM and Gufo use fixed lengths, so near them HIA can be slightly slower.
+- Broad benchmarks such as RULER have not been run.
+
+## Quick start
+
+Get the branch of your engine, for example llama.cpp:
+
+```sh
+git clone --single-branch -b hia-llama https://github.com/firelzrd/hiattn
+```
+
+Then build and start it as its guide says:
+
+| Engine | Branch | Switch on with | Guide |
+|---|---|---|---|
+| llama.cpp | `hia-llama` | `HIATTN=1 HIATTN_PP=1` and the settings of the model | [README.md](https://github.com/firelzrd/hiattn/blob/hia-llama/README.md), [docs/hiattn.md](https://github.com/firelzrd/hiattn/blob/hia-llama/docs/hiattn.md) |
+| QEngine | `hia-qengine` | `INK_HIA=1` | [docs/models/inkling-2-mini.md](https://github.com/firelzrd/hiattn/blob/hia-qengine/docs/models/inkling-2-mini.md) |
+| vLLM | `hia-vllm` | `HIA=1 ./scripts/start.sh` | [docs/HIA.md](https://github.com/firelzrd/hiattn/blob/hia-vllm/docs/HIA.md) |
+| Gufo | `hia-gufo` | `MUSE_GLIMMER_HIA`, `MUSE_GLIMMER_HIA_PROMPT` | [docs/HIA.md](https://github.com/firelzrd/hiattn/blob/hia-gufo/docs/HIA.md) |
+
+The llama.cpp version was on this branch, `hia`, until December 2026. If you have a clone of it: `git fetch origin && git switch hia-llama`.
+
+## License
+
+Each branch has the license of its engine: MIT for llama.cpp, QEngine and the Gufo extension, Apache 2.0 for vLLM.
