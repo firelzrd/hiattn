@@ -21,20 +21,23 @@ start builds the kernels with the `nvcc` of the image (`scripts/build_hia.sh`), 
 | `VLLM_HIA_TG` | `61440,768,4096,8` | generation: tokens from which it is used, chunks opened, clusters read, steps between two choices |
 | `VLLM_HIA_PP_MIN` | `24576` | tokens from which prompts use it; `0`: never |
 | `VLLM_HIA_PP_READ` | `384,1024` | prompts: chunks opened, clusters read, for every piece of 128 tokens |
-| `HIA_RAM` | `0` | GiB of RAM per GPU for the KV cache of the 13 layers, used when the VRAM is full (below) |
+| `HIA_RAM` | `0` | GiB of RAM per GPU for the KV cache of the 13 layers, used when the VRAM is full (below); only with `HIA=1` |
 | `HIA_RAM_KEEP` | `320` | blocks of VRAM that these layers leave to the others |
 | `HIA_RAM_POOL` | 128 + 128 per slot | blocks of VRAM for copies of what was read lately from RAM |
 | `IMAGES` | `4` | images per request; `0` does not load the vision tower and leaves 2 GiB more for the KV cache |
-| `UTIL` | `0.90` with HIA | HIA takes memory that vLLM does not plan for: leave room |
+| `UTIL` | `0.90` with `HIA=1` | HIA takes memory that vLLM does not plan for: leave room |
 
 ### Q8 weights
 
-The same server runs the Q8_0 weights of a GGUF file, whose answers were better than those of INT4 in our coding tests. The
-codes and scales are copied, not quantized again; the drafter stays INT4.
+The same server runs the Q8_0 weights of a GGUF file. All files are in
+[Muse-Glimmer-1.5-30B-Q8-HIA](https://huggingface.co/firelzrd/Muse-Glimmer-1.5-30B-Q8-HIA). The codes and scales are copied, not quantized again; the drafter stays
+INT4. The converter runs on the host (Python with `numpy`, `torch`, `gguf` and `safetensors`). It needs the converted INT4
+checkpoint and writes a new directory, which must not exist yet and must be on the same filesystem (hard links).
 
 ```sh
-python3 convert_q8.py muse-glimmer-1.5-30b-Q8_0.gguf models/INT4_DIR models/Q8_DIR      # needs the converted INT4 checkpoint
-MODEL_DIR=models/Q8_DIR IMAGES=0 HIA=1 HIA_SLOTS=1 HIA_RAM=3 MAXLEN=1048576 MAX_SEQS=4 ./scripts/start.sh
+export MODELS=$HOME/models/muse-glimmer-1.5
+python3 convert_q8.py muse-glimmer-1.5-30b-Q8_0.gguf $MODELS/VLLM-glimmerq4 $MODELS/VLLM-glimmerq8
+MODEL_DIR=$MODELS/VLLM-glimmerq8 IMAGES=0 HIA=1 HIA_SLOTS=1 HIA_RAM=3 MAXLEN=1048576 MAX_SEQS=4 ./scripts/start.sh
 ```
 
 The weights take about 5 GiB more per GPU than INT4, so that long contexts need `IMAGES=0` or `HIA_RAM` (below).
@@ -86,24 +89,25 @@ Q8 weights, step while listing codes. HIA with `HIA_RAM=3`; full attention with 
 
 | Section of the prompt | Full | HIA |
 |---|---|---|
-| 0 to 131k | 1,747 tokens/s | 1,669 tokens/s |
-| 131k to 262k | 1,273 tokens/s | 1,548 tokens/s |
-| 262k to 524k | 913 tokens/s | 1,475 tokens/s |
-| 524k to 786k | 658 tokens/s | 1,379 tokens/s |
-| 786k to 1,039k | 520 tokens/s | 1,273 tokens/s |
+| 0 to 131k | 2,305 tokens/s | 2,603 tokens/s |
+| 131k to 262k | 1,570 tokens/s | 2,433 tokens/s |
+| 262k to 524k | 1,050 tokens/s | 2,260 tokens/s |
+| 524k to 786k | 727 tokens/s | 2,023 tokens/s |
+| 786k to 1,039k | 554 tokens/s | 1,782 tokens/s |
 
-The whole prompt of 1,039k tokens took 1,353 s with full attention and 739 s with HIA. Codes 58 of 60 and 60 of 60, quotes 39 of 39 and 40 of 40.
+The whole prompt of 1,039k tokens took 1,211 s with full attention and 495 s with HIA. Codes 58 of 60 and 60 of 60, quotes 39 of 39 and 40 of 40.
 
 INT4 and in general:
 
 - Hidden codes: 60 of 60 at 250k and 500k in both. At 1,039k 58 with full attention, 60 with HIA; a difference this small is not a sign that HIA is better.
 - Four requests about different texts of 108k tokens: 298 -> 321 tokens/s in total for lists of codes, 138 -> 159 for prose,
-  all 80 codes right (mean of two runs).
+  all 80 codes right.
 - Q8, four different texts of 107k tokens: 115.5 ms per step and 175 tokens/s in total for lists of codes with all cells of the 13
   layers in RAM, 104.4 ms and 195 tokens/s with the VRAM used first; 80 of 80 codes in both. Random starts: 530 of 530.
 - Q8, a new text of 98k tokens read while two requests generate: 65.9 s, alone 61.0 s (full attention 67.9 s and 62.9 s).
-- The first question after a prompt is slower (35 to 38 ms per step at 1M) because the summaries are made then.
-- These numbers are from before the summaries became int8. After that change the component tests gave the same errors.
+  Measured before the Q8 kernel for large batches became 1.8 times as fast.
+- INT4: the first question after a prompt was slower (35 to 38 ms per step at 1M) because the summaries were made then.
+- The INT4 numbers are from before the summaries became int8. After that change the component tests gave the same errors.
 - Memory of the summaries at 1,039k tokens: 569 MiB per request and GPU. The tables take about 10 MB per slot and layer at 262,144 tokens.
 
 ## Limits

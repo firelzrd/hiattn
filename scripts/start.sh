@@ -168,6 +168,7 @@ if [ "$HIA" != "0" ]; then
     -v "$D/overlay/hia/model_runner.py":"$V/v1/worker/gpu/model_runner.py":ro
     -v "$D/cache/hia":/hialib:ro -e VLLM_GATTN_LIB=/hialib/libgattn.so
   )
+  if [ "$HIA" != "1" ] && [ "${HIA_RAM:-0}" != "0" ]; then echo "HIA_RAM needs HIA=1" >&2; exit 1; fi
   if [ "$HIA" = "1" ]; then
     HIA_ARGS+=(-e VLLM_HIA_PP_MIN="${VLLM_HIA_PP_MIN:-24576}" -e VLLM_HIA_PP_READ="${VLLM_HIA_PP_READ:-384,1024}"
                -e VLLM_HIA_TG="${VLLM_HIA_TG:-61440,768,4096,8}" -e VLLM_HIA_TG_SLOTS="${HIA_SLOTS:-4}")

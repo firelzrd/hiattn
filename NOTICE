@@ -18,7 +18,9 @@ This repository contains:
 3. assets/receipt.png and assets/shapes.png: generated test images, no third-party content.
 
 4. HIA (docs/HIA.md), added in the branch hia-vllm of https://github.com/firelzrd/hiattn: overlay/hia/{gattn.cu,gattn.py,
-   hia.py,hia_gen.py}, bench/hia/, scripts/build_hia.sh and docs/HIA.md, Apache-2.0, Copyright 2026 Masahito Suzuki.
+   hia.py,hia_gen.py,hia_ram.py}, bench/hia/, scripts/build_hia.sh, docs/HIA.md, tests/gpu_hia_ram.py and
+   tests/test_hia_ram_cpu.py; and the Q8_0 support: convert_q8.py, overlay/glimmer_q4/{quant8,kernels8}.py and
+   tests/gpu_kernel_check_q8.py; Apache-2.0, Copyright 2026 Masahito Suzuki.
    overlay/hia/{triton_attn.py,model_runner.py} are files of vLLM (Apache-2.0, "Copyright contributors to the vLLM
    project") with the changes in patches/triton_attn.py.diff and patches/model_runner.py.diff.
 

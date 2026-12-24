@@ -453,8 +453,8 @@ Needs: Linux, NVIDIA driver with CUDA 13 support (tested 580.196.07), docker wit
 are hard links, so keep them on the same filesystem as the download).
 
 ```bash
-git clone https://github.com/tonyd2wild/Muse-Glimmer-1.5-30B-vLLM-2x-RTX3090.git
-cd Muse-Glimmer-1.5-30B-vLLM-2x-RTX3090
+git clone --single-branch -b hia-vllm https://github.com/firelzrd/hiattn
+cd hiattn
 export MODELS=$HOME/models/muse-glimmer-1.5
 
 # 1. Meta's checkpoints (15 GB + 1.7 GB)
