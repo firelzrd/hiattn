@@ -21,7 +21,20 @@ start builds the kernels with the `nvcc` of the image (`scripts/build_hia.sh`), 
 | `VLLM_HIA_TG` | `61440,768,4096,8` | generation: tokens from which it is used, chunks opened, clusters read, steps between two choices |
 | `VLLM_HIA_PP_MIN` | `24576` | tokens from which prompts use it; `0`: never |
 | `VLLM_HIA_PP_READ` | `384,1024` | prompts: chunks opened, clusters read, for every piece of 128 tokens |
+| `IMAGES` | `4` | images per request; `0` does not load the vision tower and leaves 2 GiB more for the KV cache |
 | `UTIL` | `0.90` with HIA | HIA takes memory that vLLM does not plan for: leave room |
+
+### Q8 weights
+
+The same server runs the Q8_0 weights of a GGUF file, whose answers were better than those of INT4 in our coding tests. The
+codes and scales are copied, not quantized again; the drafter stays INT4.
+
+```sh
+python3 convert_q8.py muse-glimmer-1.5-30b-Q8_0.gguf models/INT4_DIR models/Q8_DIR      # needs the converted INT4 checkpoint
+MODEL_DIR=models/Q8_DIR IMAGES=0 HIA=1 ./scripts/start.sh
+```
+
+The weights take about 5 GiB more per GPU than INT4, so that long contexts need `IMAGES=0`.
 
 ## How it works
 

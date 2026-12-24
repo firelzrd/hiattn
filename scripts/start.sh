@@ -47,6 +47,7 @@
 #                     reading everything (the baseline HIA is compared with); 0 = as without HIA.
 #                     Needs KV=int8_per_token_head and ATTN_BACKEND=TRITON_ATTN (the fast tier)
 #   HIA_SLOTS [4]     requests that can use HIA while generating at the same time
+#   IMAGES [4]        most images per request; 0 = the vision tower is not loaded, which leaves 2 GiB more
 #   HIA_CTL []        a directory with the files "tokens" and "prompts", which change the settings of a
 #                     running server (for bench/hia)
 # Passed into the container only when set (glimmer_q4 kernel overrides, for experiments):
@@ -124,7 +125,7 @@ ARGS=(
   --gpu-memory-utilization "$UTIL"
   --max-num-seqs "$MAX_SEQS"
   --max-num-batched-tokens "$MAX_BATCHED"
-  --limit-mm-per-prompt '{"image":4,"video":0}'
+  --limit-mm-per-prompt "{\"image\":${IMAGES:-4},\"video\":0}"
   --enable-auto-tool-choice
   --tool-call-parser "$PARSER"
   --reasoning-parser "$PARSER"

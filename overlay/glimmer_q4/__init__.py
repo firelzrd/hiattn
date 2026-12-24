@@ -13,5 +13,6 @@ def register() -> None:
     if _done:
         return
     from . import quant  # noqa: F401  (registers "glimmer_q4" + custom op)
+    from . import quant8  # noqa: F401  (registers "glimmer_q8")
 
     _done = True
