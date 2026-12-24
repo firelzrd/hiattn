@@ -51,7 +51,7 @@ Build Gufo with the extension. The `flake.lock` pins the Gufo revision it was
 validated with (see [Gufo versions](#gufo-versions)):
 
 ```sh
-git clone https://github.com/franzmoca/muse-glimmer-gufo-extension
+git clone --single-branch -b hia-gufo https://github.com/firelzrd/hiattn muse-glimmer-gufo-extension
 cd muse-glimmer-gufo-extension
 nix build    # ./result/bin/gufo
 ```

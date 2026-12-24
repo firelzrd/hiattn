@@ -33,7 +33,7 @@ their packed KV cache; with GGUF weights full attention is used.
 
 ## Results
 
-Radeon 8060S (Strix Halo), DFlash2 drafting, 241k tokens, one run each.
+Radeon 8060S (Strix Halo), DFlash2 drafting, 241k tokens, measured.
 
 | | Full attention | HIA |
 | --- | ---: | ---: |
