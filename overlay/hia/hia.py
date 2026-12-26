@@ -17,7 +17,7 @@ def _call(name, a):
         for f in (_lib.g_scan_run, _lib.g_rows_run): f.argtypes = [CT.c_void_p, CT.c_void_p]
     assert getattr(_lib, name)(CT.byref(a), torch.cuda.current_stream().cuda_stream) == 0
 MIN = int(os.environ.get("VLLM_HIA_PP_MIN", "0"))         # cells from which prompts use it; 0: never
-OPEN, READ = (int(x) for x in os.environ.get("VLLM_HIA_PP_READ", "384,1024").split(","))   # chunks opened, clusters read
+OPEN, READ = (int(x) for x in os.environ.get("VLLM_HIA_PP_READ", "640,2048").split(","))   # chunks opened, clusters read
 CTL = os.environ.get("VLLM_HIA_CTL")                      # for studies: a file "MIN OPEN READ" that replaces these while the server runs
 _ctl = 0
 def control():

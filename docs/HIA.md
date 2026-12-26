@@ -19,8 +19,8 @@ start builds the kernels with the `nvcc` of the image (`scripts/build_hia.sh`), 
 | `HIA` | `0` | `1`: on. `full`: only the rewritten attention kernels, reading everything; HIA is compared with this |
 | `HIA_SLOTS` | `4` | requests that can use HIA while generating at the same time; further ones use full attention |
 | `VLLM_HIA_TG` | `61440,768,4096,8` | generation: tokens from which it is used, chunks opened, clusters read, steps between two choices |
-| `VLLM_HIA_PP_MIN` | `24576` | tokens from which prompts use it; `0`: never |
-| `VLLM_HIA_PP_READ` | `384,1024` | prompts: chunks opened, clusters read, for every piece of 128 tokens |
+| `VLLM_HIA_PP_MIN` | `57344` | tokens from which prompts use it; `0`: never |
+| `VLLM_HIA_PP_READ` | `640,2048` | prompts: chunks opened, clusters read, for every piece of 128 tokens |
 | `HIA_RAM` | `0` | GiB of RAM per GPU for the KV cache of the 13 layers, used when the VRAM is full (below); only with `HIA=1` |
 | `HIA_RAM_KEEP` | `320` | blocks of VRAM that these layers leave to the others |
 | `HIA_RAM_POOL` | 128 + 128 per slot | blocks of VRAM for copies of what was read lately from RAM |
@@ -79,6 +79,9 @@ blocks, once the VRAM is used up except for `HIA_RAM_KEEP` blocks; the other lay
 Two RTX 3090s with NVLink, speculative decoding, measured. "Full" is `HIA=full`: the stock int8 kernel is much slower for
 verify steps (84.7 ms at about 100k tokens; the rewritten one 27 to 29 ms), so it would not be a fair baseline.
 
+The prompts of this section were read with `VLLM_HIA_PP_MIN=24576` and `VLLM_HIA_PP_READ=384,1024`, the defaults before "Settings for
+prompts" below; the new ones read a little slower.
+
 | Tokens | Step, full | Step, HIA | Prompt, full | Prompt, HIA |
 |---|---|---|---|---|
 | 100k (prompt: 120k) | 27.1 ms | 26.3 ms | 2,261 tokens/s | 2,601 tokens/s |
@@ -120,13 +123,49 @@ INT4 and in general:
 - The INT4 numbers are from before the summaries became int8. After that change the component tests gave the same errors.
 - Memory of the summaries at 1,039k tokens: 569 MiB per request and GPU. The tables take about 10 MB per slot and layer at 262,144 tokens.
 
+### Settings for prompts
+
+Q8 weights, measured. A text grew by 20,480 tokens per request; the time of each part against full attention (three rounds, which
+differed by less than 1%):
+
+| Place in the prompt | `384,1024` | `640,2048` | `768,3072` |
+|---|---|---|---|
+| 41k to 61k | -4.4% | +0.8% | +2.6% |
+| 61k to 82k | -10.2% | -5.2% | -0.8% |
+| 102k to 123k | -20.4% | -16.1% | -12.4% |
+| 225k to 246k | -38.4% | -35.5% | -32.8% |
+
+HIA pays from about 40k, 54k and 67k tokens on. The old start of 24,576 made prompts slower up to about 40k.
+
+How far the answers move was measured with codes hidden in a text of 210k tokens, 24 questions about codes that are there and 24
+about codes that are not, answered at once without reasoning (`logp`: of the right code, mean):
+
+| Prompt | Right, of 24 codes | `logp` | Prompt speed |
+|---|---|---|---|
+| Full attention | 24 | -0.08 | 1,920 tokens/s |
+| `384,1024` from 40,960 | 15 | -3.74 | 2,405 tokens/s |
+| `640,2048` from 57,344 | 20 | -1.39 | 2,299 tokens/s |
+| `1024,4096` from 69,632 | 20 | -1.17 | 2,143 tokens/s |
+| All chunks opened, all clusters read | 24 | -0.09 | 1,364 tokens/s |
+
+- With reasoning, as in normal use, five texts of 88k to 228k tokens, 120 questions: full attention 115 right, `640,2048` from 57,344
+  115, the old defaults 112.
+- Reading everything through HIA gives the answers of full attention, so what is left comes from the choice. It is shared by
+  128 tokens: chosen for every 16 tokens, the same amount gave 24 of 24, but at 1,113 tokens/s.
+- 32 instead of 16 of the 128 tokens as voters, from 77,824 on, against the defaults, five texts of 100k to 227k, 240 questions without
+  reasoning: 110 against 105 of 120 codes, but the divergence from full attention was not reliably smaller (0.030 less, 95% interval
+  -0.003 to 0.064), and prompts are read 2 to 5% slower. Not adopted.
+- 32 means per chunk, or exact scores for every chunk, were no better than 16 means.
+- Not measured beyond 228k tokens.
+
 ## Limits
 
 - Only for this model and recipe: 16 query heads per KV head on each GPU, 128 dimensions per head, int8 per token and head.
 - Requests beyond `HIA_SLOTS` generate with full attention. While a long prompt is read, the other requests get a few tokens per
   step of up to `MAX_BATCHED` prompt tokens: with Q8 they paused for up to 5.6 s.
 - The output is an approximation, and depends on when a choice was made: the same request can give another text.
-- The settings were chosen on this model. HIA starts at fixed lengths, which are not measured at the start.
+- The settings were chosen on this model and two RTX 3090s. HIA starts at fixed lengths, which are not measured at the start.
+- Questions answered without reasoning about details of a very long prompt suffer most; `VLLM_HIA_PP_MIN=0` reads prompts exactly.
 
 ## Tests
 
@@ -136,7 +175,7 @@ INT4 and in general:
 running server through files:
 
 ```sh
-mkdir -p ctl; echo "0 1 1 1" > ctl/tokens; echo "24576 384 1024" > ctl/prompts
+mkdir -p ctl; echo "0 1 1 1" > ctl/tokens; echo "57344 640 2048" > ctl/prompts
 HIA=1 HIA_CTL=ctl ./scripts/start.sh
 python3 bench/hia/many.py 8021 book.txt ctl/tokens 109000 "0,1,1,1;61440,768,4096,8" 4 apart
 python3 bench/hia/stress.py 8021 book.txt ctl/tokens "61440,768,4096,8" 66000 8 5

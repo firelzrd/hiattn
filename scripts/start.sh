@@ -171,7 +171,7 @@ if [ "$HIA" != "0" ]; then
   )
   if [ "$HIA" != "1" ] && [ "${HIA_RAM:-0}" != "0" ]; then echo "HIA_RAM needs HIA=1" >&2; exit 1; fi
   if [ "$HIA" = "1" ]; then
-    HIA_ARGS+=(-e VLLM_HIA_PP_MIN="${VLLM_HIA_PP_MIN:-24576}" -e VLLM_HIA_PP_READ="${VLLM_HIA_PP_READ:-384,1024}"
+    HIA_ARGS+=(-e VLLM_HIA_PP_MIN="${VLLM_HIA_PP_MIN:-57344}" -e VLLM_HIA_PP_READ="${VLLM_HIA_PP_READ:-640,2048}"
                -e VLLM_HIA_TG="${VLLM_HIA_TG:-61440,768,4096,8}" -e VLLM_HIA_TG_SLOTS="${HIA_SLOTS:-4}")
     if [ "${HIA_RAM:-0}" != "0" ]; then
       HIA_ARGS+=(-e VLLM_HIA_RAM="$HIA_RAM" -e VLLM_HIA_RAM_KEEP="${HIA_RAM_KEEP:-320}" -e VLLM_HIA_RAM_POOL="${HIA_RAM_POOL:-}")

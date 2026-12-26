@@ -42,7 +42,7 @@ for N in [int(x) for x in sys.argv[5].split(",")]:
             if 20 <= over <= 40: return t + menu
             t += " a" * ((30 - over) % 448)
         raise SystemExit("no fitting length")
-    for read, pp, arms in (("full", "0 1 1", (("full", "0 1 1 1"), ("HIA", TG))), ("HIA", "24576 384 1024", (("HIA", TG),))):
+    for read, pp, arms in (("full", "0 1 1", (("full", "0 1 1 1"), ("HIA", TG))), ("HIA", "57344 640 2048", (("HIA", TG),))):
         text = fit("Copy %s %s.\n" % (run, read)); put(sys.argv[4], pp); put(sys.argv[3], "0 1 1 1"); r = ask(text + pick % 1, 1)
         print("%d tokens, read with %s: %.1f s = %.0f t/s (cached %d)" % (r["prompt"], read, r["ttft"], (r["prompt"] - r["cached"]) / r["ttft"], r["cached"]), flush=True)
         for arm, ctl in arms:
