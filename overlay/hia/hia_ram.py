@@ -6,6 +6,7 @@ import ctypes, os
 RAM = int(float(os.environ.get("VLLM_HIA_RAM", "0")) * 2**30)
 KEEP = int(os.environ.get("VLLM_HIA_RAM_KEEP", "320"))      # blocks of VRAM that layers with global attention leave to the others; a very large number: all of their cells are in RAM
 POOL = int(os.environ.get("VLLM_HIA_RAM_POOL") or 128 + 128 * int(os.environ.get("VLLM_HIA_TG_SLOTS", "4")))   # blocks of VRAM for copies of what was read lately from RAM (hia.py, Pool); 0: none
+SHORT = int(os.environ.get("VLLM_HIA_TG", "0").split(",")[0]) or 1 << 40      # generation reads all cells in every step below this many tokens (hia_gen.py)
 first = 0                                                 # in a worker: the first block in RAM
 _host = False
 def wrap(owner, name, make): setattr(owner, name, make(getattr(owner, name)))
@@ -14,6 +15,7 @@ class Queue:
     def __init__(self, make, blocks, vram):
         self.vram, self.parts, self.wide = vram, (make([b for b in blocks if b.block_id < vram - POOL]), make([b for b in blocks if b.block_id >= vram])), False
         self.when, self.now, self.kept = {}, 0, 0           # by free block worth keeping: when it was freed; how many of them are in VRAM
+        self.short = False                                  # the request asking now is one that reads all of its cells in every step
         self.passed = frozenset()                           # blocks to give away before all others that are in the prefix cache
     def of(self, b): return self.parts[b.block_id >= self.vram]
     @property
@@ -25,9 +27,9 @@ class Queue:
             return [self.gone(b) for b in v.popleft_n(n)]
         return [self.widest(v, r) for _ in range(n)]
     def widest(self, v, r):
-        """A block for global attention: from VRAM while more than KEEP blocks there hold nothing worth keeping, else what was left longest ago."""
+        """A block for global attention: from VRAM while blocks there hold nothing worth keeping (KEEP of them are left to the others, unless every step reads this one), else what was left longest ago."""
         a, b = v._cached_head, r.fake_free_list_head.next_free_block
-        if not r.num_free_blocks or v.num_free_blocks - self.kept > KEEP: return self.gone(v.popleft())
+        if not r.num_free_blocks or v.num_free_blocks - self.kept > (0 if self.short else KEEP): return self.gone(v.popleft())
         if a is None or v.num_free_blocks <= KEEP or self.when.get(b.block_id, 0) <= self.when.get(a.block_id, 0): return self.gone(r.popleft())
         v.remove(a); return self.gone(a)
     def gone(self, b):
@@ -94,7 +96,10 @@ def order(co):
         def g(request_id, new_computed_blocks, num_local_computed_tokens, *a, **k): note(request_id, 0, num_local_computed_tokens); return f(request_id, new_computed_blocks, num_local_computed_tokens, *a, **k)
         return g
     def cache(f):
-        def g(request, *a, **k): note(request.request_id, 1, request.shared_prefix_boundary); note(request.request_id, 2, request.num_prompt_tokens); return f(request, *a, **k)
+        def g(request, *a, **k): note(request.request_id, 1, request.shared_prefix_boundary); return f(request, *a, **k)
+        return g
+    def skip(f):                                            # comes before a request gets blocks
+        def g(request_id, n, num_prompt_tokens=None): note(request_id, 2, num_prompt_tokens or 0); q.short = (num_prompt_tokens or 0) < SHORT; return f(request_id, n, num_prompt_tokens)
         return g
     def free(f):
         def g(request, *a, **k):
@@ -111,7 +116,7 @@ def order(co):
             try: return f(request_id, first, last)
             finally: q.passed = frozenset()
         return g
-    co.allocate_new_computed_blocks = hit(co.allocate_new_computed_blocks); co.cache_blocks = cache(co.cache_blocks); co.free = free(co.free); co.pop_blocks_for_free = free(co.pop_blocks_for_free)
+    co.allocate_new_computed_blocks = hit(co.allocate_new_computed_blocks); co.cache_blocks = cache(co.cache_blocks); co.remove_skipped_blocks = skip(co.remove_skipped_blocks); co.free = free(co.free); co.pop_blocks_for_free = free(co.pop_blocks_for_free)
     for m in co.single_type_managers:
         if hasattr(m, "num_retained_tokens"): m._remove_blocks_in_range = remove(m, m._remove_blocks_in_range)
 def install():
