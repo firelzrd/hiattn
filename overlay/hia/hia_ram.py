@@ -13,6 +13,8 @@ class Queue:
     """The free blocks in two queues, VRAM and RAM, with the interface of FreeKVCacheBlockQueue."""
     def __init__(self, make, blocks, vram):
         self.vram, self.parts, self.wide = vram, (make([b for b in blocks if b.block_id < vram - POOL]), make([b for b in blocks if b.block_id >= vram])), False
+        self.when, self.now, self.kept = {}, 0, 0           # by free block worth keeping: when it was freed; how many of them are in VRAM
+        self.passed = frozenset()                           # blocks to give away before all others that are in the prefix cache
     def of(self, b): return self.parts[b.block_id >= self.vram]
     @property
     def num_free_blocks(self): return sum(p.num_free_blocks for p in self.parts)
@@ -20,17 +22,28 @@ class Queue:
         v, r = self.parts
         if not self.wide:
             if n > v.num_free_blocks: raise ValueError("no VRAM left for %d blocks of the KV cache" % n)
-            return v.popleft_n(n)
-        a = min(n, max(v.num_free_blocks - KEEP, 0)); b = min(n - a, r.num_free_blocks); return v.popleft_n(n - b) + r.popleft_n(b)
+            return [self.gone(b) for b in v.popleft_n(n)]
+        return [self.widest(v, r) for _ in range(n)]
+    def widest(self, v, r):
+        """A block for global attention: from VRAM while more than KEEP blocks there hold nothing worth keeping, else what was left longest ago."""
+        a, b = v._cached_head, r.fake_free_list_head.next_free_block
+        if not r.num_free_blocks or v.num_free_blocks - self.kept > KEEP: return self.gone(v.popleft())
+        if a is None or v.num_free_blocks <= KEEP or self.when.get(b.block_id, 0) <= self.when.get(a.block_id, 0): return self.gone(r.popleft())
+        v.remove(a); return self.gone(a)
+    def gone(self, b):
+        if self.when.pop(b.block_id, 0) and b.block_id < self.vram: self.kept -= 1
+        return b
     def popleft(self): return self.popleft_n(1)[0]
-    def remove(self, b): self.of(b).remove(b)
-    def append(self, b): self.of(b).append(b)
+    def remove(self, b): self.of(b).remove(b); self.gone(b)
+    def append(self, b): self.append_n([b])
     def _split(self, name, blocks):
         for i, p in enumerate(self.parts): getattr(p, name)([b for b in blocks if (b.block_id >= self.vram) == bool(i)])
     def prepend_n(self, blocks): self._split("prepend_n", blocks)
-    def append_n(self, blocks): self._split("append_n", blocks)
+    def append_n(self, blocks):
+        self.now += 1; last = [b for b in blocks if b.block_id not in self.passed]; self._split("insert_before_cached", [b for b in blocks if b.block_id in self.passed]); self._split("append_n", last)
+        self.when.update((b.block_id, self.now) for b in last); self.kept += sum(b.block_id < self.vram for b in last)
     def insert_before_cached(self, blocks): self._split("insert_before_cached", blocks)
-    def reset_cached_head(self): [p.reset_cached_head() for p in self.parts]
+    def reset_cached_head(self): self.when.clear(); self.kept = 0; [p.reset_cached_head() for p in self.parts]
     def get_all_free_blocks(self): return [b for p in self.parts for b in p.get_all_free_blocks()]
     def iter_blocks_after(self, cursor):
         for i, p in enumerate(self.parts):
@@ -70,6 +83,37 @@ def split(co, log):
             else: w -= len(free)
         return t if w <= v and g <= max(v - max(w, 0) - KEEP, 0) + r else pool.num_gpu_blocks + 1
     co.get_num_blocks_to_allocate = total
+def order(co):
+    """What a request leaves behind its sliding windows can only serve a prompt that branches off there, but as the last blocks to be
+    freed they pushed out what the next turn of every other conversation needs: one long prompt, and all of them were read again from
+    the start. Now they go first, except for the windows before the places where prompts are known to go on: where the request itself
+    went on from the cache, where it left a prefix shared with others, and the end of its prompt."""
+    q, ends = co.block_pool.free_block_queue, {}            # by request: these places, in tokens
+    def note(rid, i, n): ends.setdefault(rid, [0, 0, 0])[i] = n
+    def hit(f):
+        def g(request_id, new_computed_blocks, num_local_computed_tokens, *a, **k): note(request_id, 0, num_local_computed_tokens); return f(request_id, new_computed_blocks, num_local_computed_tokens, *a, **k)
+        return g
+    def cache(f):
+        def g(request, *a, **k): note(request.request_id, 1, request.shared_prefix_boundary); note(request.request_id, 2, request.num_prompt_tokens); return f(request, *a, **k)
+        return g
+    def free(f):
+        def g(request, *a, **k):
+            try: return f(request, *a, **k)
+            finally: ends.pop(request.request_id, None)
+        return g
+    def remove(m, f):
+        size = m.block_size; need = -(-m.num_retained_tokens // size) + 1
+        def g(request_id, first, last):
+            blocks = m.req_to_blocks.get(request_id, ()); last = min(last, len(blocks))
+            if last <= first or blocks[last - 1].is_null: return f(request_id, first, last)
+            keep = [(n // size - need, n // size + 1) for n in ends.get(request_id, ()) if n]
+            q.passed = {blocks[i].block_id for i in range(first, last) if not blocks[i].is_null and not any(a <= i < b for a, b in keep)}
+            try: return f(request_id, first, last)
+            finally: q.passed = frozenset()
+        return g
+    co.allocate_new_computed_blocks = hit(co.allocate_new_computed_blocks); co.cache_blocks = cache(co.cache_blocks); co.free = free(co.free); co.pop_blocks_for_free = free(co.pop_blocks_for_free)
+    for m in co.single_type_managers:
+        if hasattr(m, "num_retained_tokens"): m._remove_blocks_in_range = remove(m, m._remove_blocks_in_range)
 def install():
     if RAM <= 0: return
     from vllm.logger import init_logger
@@ -110,6 +154,6 @@ def install():
             if hasattr(m, name): setattr(m, name, new)
     wrap(gpu_worker.Worker, "determine_available_memory", lambda f: lambda self, *a, **k: f(self, *a, **k) + RAM)
     def init(f):
-        def g(self, *a, **k): f(self, *a, **k); split(self, log)
+        def g(self, *a, **k): f(self, *a, **k); split(self, log); order(self)
         return g
     wrap(kv_cache_coordinator.KVCacheCoordinator, "__init__", init)

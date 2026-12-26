@@ -59,6 +59,11 @@ same address range, so that vLLM and the kernels use them like the others. Only 
 blocks, once the VRAM is used up except for `HIA_RAM_KEEP` blocks; the other layers read all of their cells in every step.
 
 - Generation reads RAM only when a choice is made, every 8 steps, and for the cells after the last whole block.
+- Which blocks are given away first when the cache is full: what a request has left behind its sliding windows, then what was
+  left longest ago, in VRAM or RAM. In the order of vLLM, one long prompt took the windows of all other conversations, which then
+  read their prompts again from the start. Kept are the windows where a prompt went on from the cache, where it left a prefix
+  shared with others, and at its end. Simulated with vLLM's own cache manager (`tests/test_hia_order_cpu.py`): 4 conversations of
+  30k to 50k tokens and a new prompt of 200k in every round read 42208 tokens again per turn before, 245 now.
 - The chunks opened lately stay in a pool in VRAM, so that a choice copies only what is new from RAM. The results are the
   same, bit for bit, as without the pool (`tests/gpu_hia_ram.py`).
 - Full attention can read this memory too, but it reads all of it in every step: 402 ms per step at 119k tokens with all
