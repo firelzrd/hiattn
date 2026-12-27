@@ -1,7 +1,7 @@
 # HIA with the pool for blocks in RAM (overlay/hia/hia.py, Pool) must give exactly what direct reads give, also after blocks were written
 # again. A random cache; "RAM" is only a block number here. Run inside the image with overlay/hia mounted and VLLM_GATTN_LIB set.
 import os, types, torch
-os.environ.update(VLLM_HIA_PP_MIN="4096", VLLM_HIA_PP_READ="48,128", VLLM_HIA_TG="4096,64,256,8", VLLM_HIA_TG_SLOTS="2", VLLM_HIA_TG_LAYERS="1", VLLM_HIA_RAM_POOL="96")
+os.environ.update(VLLM_HIA_PP_MIN="4096", VLLM_HIA_PP_READ="48,128", VLLM_HIA_TG="4096,64,256,8", VLLM_HIA_TG_SLOTS="2", VLLM_HIA_TG_LAYERS="1", VLLM_HIA_RAM_POOL="96", VLLM_HIA_RAM_NEAR="0")
 from vllm.v1.attention.ops import gattn, hia, hia_gen
 from vllm.v1.core import hia_ram
 from vllm.vllm_flash_attn import flash_attn_varlen_func as flash
@@ -45,4 +45,22 @@ for s in range(4):
     if s == 1: hia._index.clear(); hia_gen.parts = None; gattn.prompt(qs[a:b], k, v, one, ks, vs, tabs[s: s + 1], z, lens[s], 0.1, 0)
     else: gattn.run(qs[a:b], k, v, one, ks, vs, tabs[s: s + 1], z, ln[s: s + 1], 0.1, 0)
     e = ((one.float() - out[a:b].float()).norm() / one.float().norm()).item(); print("sequence %d of a mixed step: difference %.1e" % (s, e)); assert e < 5e-3
+# short conversations: whole blocks in RAM are read from copies, which must not be seen in any value
+hia_ram.first = 200; hia_ram.POOL, hia_ram.NEAR = 96, 60; whole = 60; base = torch.stack([table[0][:whole + 1], table[0][20: 21 + whole]]); far = (base[:, :whole] >= 200).sum(1).tolist(); near = hia_gen.Near(200, 104, 60)
+lens2 = torch.tensor([whole * bs + 100, whole * bs + 30], dtype=torch.int32, device=d); st = torch.tensor([0, 16, 32], dtype=torch.int32, device=d); L.k = k
+def full(t): out = torch.zeros_like(q[:32]); gattn.run(q[:32], k, v, out, ks, vs, t, st, lens2, 0.1, 0); return out
+def step(rows): t = base.clone(); near.step([L], t, rows); return t
+hia_ram.first = 0; hia_gen.ON = False; want = full(base); assert want.isfinite().all() and want.abs().sum() > 0
+for name, rows in (("part of the blocks", [(0, "a", 30), (1, "b", 20)]), ("grown", [(0, "a", whole), (1, "b", 40)]), ("one block less for a moment", [(0, "a", whole - 1), (1, "b", 40)]), ("begun anew", [(0, "a", 10), (1, "c", whole)]), ("one ended", [(1, "c", whole)])):
+    t = step(rows); got = full(t); mine = [x for _, m in near.of.values() for x in m]; moved = (t != base).sum().item()
+    print("short, %s: same %s, %d blocks read from copies, %d of them free" % (name, bool((got == want).all()), moved, len(near.free))); assert (got == want).all() and moved > 0
+    assert sorted(mine + near.free) == list(range(104, 164)) and set(near.of) == {r for _, r, _ in rows} and all(104 <= x < 164 for x in t[t != base].tolist())
+old = base[1, :whole][base[1, :whole] >= 200][:5].long(); step([]); write(old); want = full(base); assert (full(step([(1, "d", whole)])) == want).all(), "blocks written for another request"
+# the pool goes on with what is not lent, and gets everything back
+hia_ram.NEAR = 0; near.step([L], base.clone(), []); assert not hia._lent and len(near.free) == 60; hia._pools.clear(); hia_ram.first = 200; hia_gen.ON = True
+def pools(lent): p = next(iter(hia._pools.values())); s = p.slots(range(104, 200)); f = (p.used[s] == 1 << 61).view(-1, p.per); assert p.lent == lent * p.per == f.sum() and (p.owner[s].view(-1, p.per)[f] == -1).all(), (p.lent, lent)
+hia._index.clear(); check("pool, nothing lent", cells, T); pools(0)
+step([(0, "a", 30), (1, "b", 20)]); n = len(hia._lent); assert n > 0; pools(n); check("pool, %d blocks lent" % n, cells, T, clear=False); pools(n)
+hia._pools.clear(); check("a new pool, %d blocks lent" % n, cells, T); pools(n)
+step([(1, "b", 20)]); pools(len(hia._lent)); step([]); pools(0); check("pool, all given back", cells, T, clear=False); pools(0)
 print("ok")

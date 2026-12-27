@@ -40,7 +40,7 @@ def turn(m, tokens, answer):
     for i in range(answer // 4):
         r.append_output_token_ids([random.randrange(1000, 100000) for _ in range(4)]); assert m.allocate_slots(r, 4, num_lookahead_tokens=15) is not None; r.num_computed_tokens += 4
     global slow
-    slow = B * sum(b.block_id >= 1344 for b in m.coordinator.single_type_managers[3].req_to_blocks[r.request_id]) if len(tokens) < 61440 else 0      # tokens that every step reads from RAM
+    slow = B * sum(b.block_id >= 1344 for b in m.coordinator.single_type_managers[3].req_to_blocks[r.request_id]) if len(tokens) < 61440 else 0      # tokens in RAM, of which every step reads a copy in VRAM if there is room
     out = list(r.all_token_ids); r.status = 6; m.free(r); return hit, out
 def text(n): return [random.randrange(1000, 100000) for _ in range(n)]
 def play(fixed, chats, length, system, long, rounds=6, answer=600):
@@ -61,7 +61,7 @@ bad = 0; PART = sys.argv[1] if len(sys.argv) > 1 else "0123456"      # some of t
 for i, (name, a) in enumerate((("2 chats of 30k, a prompt of 100k", (2, 30000, 10000, 100000)), ("2 chats of 30k, 200k", (2, 30000, 10000, 200000)), ("4 chats of 30k, 200k", (4, 30000, 10000, 200000)),
                 ("3 chats of 60k, 300k", (3, 60000, 10000, 300000)), ("4 chats of 30k, nothing long", (4, 30000, 10000, 0)), ("8 chats of 20k, nothing long", (8, 20000, 10000, 0)))):
     if str(i) not in PART: continue
-    old, new = play(False, *a), play(True, *a); print("%-32s read again per turn: %6.0f before, %5.0f now (most: %d, %d); in RAM and read in every step: %5.0f before, %5.0f now" % (name, old[0], new[0], old[1], new[1], old[2], new[2])); bad += new[0] > 2 * B or (a[0] < 8 and new[2] > 3000)
+    old, new = play(False, *a), play(True, *a); print("%-32s read again per turn: %6.0f before, %5.0f now (most: %d, %d); in RAM and needed in every step: %5.0f before, %5.0f now" % (name, old[0], new[0], old[1], new[1], old[2], new[2])); bad += new[0] > 2 * B or (a[0] < 8 and new[2] * a[0] > H.NEAR * B)       # what is in RAM must fit into the copies (hia_gen.py, Near)
 # a prefix shared by conversations that begin one after the other, with long prompts in between: found from the third on at the latest
 for fixed in (False, True) if "6" in PART else ():
     random.seed(2); m = manager(fixed); s = text(20000); hits = []

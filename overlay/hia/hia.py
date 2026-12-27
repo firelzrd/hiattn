@@ -63,7 +63,7 @@ class Pool:
     """For a KV cache partly in RAM (hia_ram.py): chunks of blocks in RAM that were read lately, in the last blocks of the VRAM, which
     the scheduler does not give out. A layer has its own. The kernels see blocks of one chunk, whose numbers count units of bytes from the cache's start."""
     def __init__(self, k, first, blocks):                 # the first block in RAM; blocks for the pool before it
-        d = k.device; self.bs = k.shape[1]; self.per = self.bs // C; self.k, self.first, self.n = k, first, blocks * self.per; self.clock = self.held = 0
+        d = k.device; self.bs = k.shape[1]; self.per = self.bs // C; self.k, self.first, self.n = k, first, blocks * self.per; self.clock = self.held = self.lent = 0
         self.where = torch.full((k.shape[0] * self.per,), -1, dtype=torch.long, device=d); self.owner = torch.full((self.n,), -1, dtype=torch.long, device=d); self.used = torch.zeros(self.n, dtype=torch.long, device=d)
         self.sig = torch.full((k.shape[0] - first, self.bs), float("nan"), device=d); self.start = (first - blocks) * self.per; self.mem = pages(k, C * CELL); self.unit = math.gcd(k.stride(0), C * CELL); self.step = (k.stride(0) // self.unit, C * CELL // self.unit)
     def drop(self, c):                                    # chunks of the cache
@@ -74,7 +74,7 @@ class Pool:
     def load(self, cache, chunks, hold=False):
         """Different chunks of the text, for the kernels; None: too many. hold: they are read again, and stay until release()."""
         self.clock += 1; c = cache.table[chunks // self.per].long() * self.per + chunks % self.per; far = c[c >= self.first * self.per]
-        if len(far) + self.held > self.n: return None
+        if len(far) + self.held > self.n - self.lent: return None
         if hold: self.drop(far); self.held = len(far)
         w = self.where[far]; self.used[w[w >= 0]] = self.clock; miss = far[w < 0]; self.reads = len(miss)
         if len(miss):
@@ -85,14 +85,19 @@ class Pool:
         if t is None: t = cache.near = torch.zeros(len(cache.table) * self.per, dtype=torch.int32, device=c.device)
         c = torch.where(c >= self.first * self.per, self.start + self.where[c], c); t[chunks] = (c // self.per * self.step[0] + c % self.per * self.step[1]).int()
         n = Cache.__new__(Cache); n.k, n.table, n.bs, n.ptr, n.at = cache.k, t, C, cache.ptr, (self.unit, CELL, self.unit // 4, CELL // 4); return n
+    def slots(self, blocks): return (torch.tensor(sorted(blocks), dtype=torch.long, device=self.used.device)[:, None] * self.per - self.start + torch.arange(self.per, device=self.used.device)).view(-1)
+    def lend(self, blocks):                               # what they hold is forgotten, and they are not taken until back()
+        if blocks: s = self.slots(blocks); o = self.owner[s]; self.where[o[o >= 0]] = -1; self.owner[s] = -1; self.used[s] = 1 << 61; self.lent += len(s)
+    def back(self, blocks):
+        if blocks: s = self.slots(blocks); self.used[s] = 0; self.lent -= len(s)
     def release(self):
         s = (self.used == 1 << 60).nonzero()[:, 0]; self.where[self.owner[s]] = -1; self.owner[s] = -1; self.used[s] = 0; self.held = 0
-_pools = {}
+_pools, _lent = {}, set()                              # blocks lent to short conversations (hia_gen.py, Near)
 def pool(cache, blocks):                                  # of a layer; None: all of these blocks of the text are in VRAM
     from vllm.v1.core import hia_ram
     if not hia_ram.first or not hia_ram.POOL or not bool((cache.table[:blocks] >= hia_ram.first).any()): return None
     p = _pools.get(cache.k.data_ptr())
-    if p is None: p = _pools[cache.k.data_ptr()] = Pool(cache.k, hia_ram.first, hia_ram.POOL)
+    if p is None: p = _pools[cache.k.data_ptr()] = Pool(cache.k, hia_ram.first, hia_ram.POOL); p.lend(_lent)
     return p
 class Index:
     """The means of the whole blocks of the sequence that a layer reads now, in the order of the text. A block is summed up again

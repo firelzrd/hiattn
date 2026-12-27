@@ -8,12 +8,12 @@ bl = [B(i) for i in range(200)]; q = H.Queue(F, bl[1:], 60); free = set(range(1,
 random.seed(1)
 for step in range(20000):
     if random.random() < .5:
-        q.wide = random.random() < .7; v = sum(i < 60 for i in free); r = len(free) - v; n = random.randint(0, 12)
+        q.wide = random.random() < .7; q.short = random.random() < .5; q.left = random.randint(0, 10); v = sum(i < 60 for i in free); r = len(free) - v; n = random.randint(0, 12)
         if n > (max(v - 10, 0) + r if q.wide else v): continue
         got = q.popleft_n(n); ids = [b.block_id for b in got]; assert len(ids) == n and set(ids) <= free
         if not q.wide: assert all(i < 60 for i in ids)
         elif any(i >= 60 for i in ids): assert v - sum(i < 60 for i in ids) - q.kept <= 10       # RAM only when VRAM has few blocks without use
-        if q.wide: assert v - sum(i < 60 for i in ids) >= min(v, 10)
+        if q.wide: assert v - sum(i < 60 for i in ids) >= min(v, max(4, q.left) if q.short else 10), "no VRAM left for the other layers"
         free -= set(ids); used += got
     elif used:
         random.shuffle(used); k = random.randint(1, min(12, len(used))); back, used = used[:k], used[k:]

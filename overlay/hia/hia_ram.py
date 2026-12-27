@@ -5,8 +5,11 @@
 import ctypes, os
 RAM = int(float(os.environ.get("VLLM_HIA_RAM", "0")) * 2**30)
 KEEP = int(os.environ.get("VLLM_HIA_RAM_KEEP", "320"))      # blocks of VRAM that layers with global attention leave to the others; a very large number: all of their cells are in RAM
+LEAST = KEEP * 2 // 5                                     # the same for requests that read all of their cells in every step. With nothing left, the next step of any request had no room for its windows
 POOL = int(os.environ.get("VLLM_HIA_RAM_POOL") or 128 + 128 * int(os.environ.get("VLLM_HIA_TG_SLOTS", "4")))   # blocks of VRAM for copies of what was read lately from RAM (hia.py, Pool); 0: none
 SHORT = int(os.environ.get("VLLM_HIA_TG", "0").split(",")[0]) or 1 << 40      # generation reads all cells in every step below this many tokens (hia_gen.py)
+NEAR = min(int(os.environ.get("VLLM_HIA_RAM_NEAR", "256")), POOL * 2 // 5)     # of these, the most that are lent for whole copies of what short conversations have in RAM (hia_gen.py, Near)
+TURNS = int(os.environ.get("VLLM_HIA_PP_TURNS", "8"))      # steps for the others after 8,192 tokens of a prompt; 0: as vLLM
 first = 0                                                 # in a worker: the first block in RAM
 _host = False
 def wrap(owner, name, make): setattr(owner, name, make(getattr(owner, name)))
@@ -16,6 +19,7 @@ class Queue:
         self.vram, self.parts, self.wide = vram, (make([b for b in blocks if b.block_id < vram - POOL]), make([b for b in blocks if b.block_id >= vram])), False
         self.when, self.now, self.kept = {}, 0, 0           # by free block worth keeping: when it was freed; how many of them are in VRAM
         self.short = False                                  # the request asking now is one that reads all of its cells in every step
+        self.left = 0                                       # what the other layers of the request asking now will take from the VRAM in this step
         self.passed = frozenset()                           # blocks to give away before all others that are in the prefix cache
     def of(self, b): return self.parts[b.block_id >= self.vram]
     @property
@@ -27,10 +31,10 @@ class Queue:
             return [self.gone(b) for b in v.popleft_n(n)]
         return [self.widest(v, r) for _ in range(n)]
     def widest(self, v, r):
-        """A block for global attention: from VRAM while blocks there hold nothing worth keeping (KEEP of them are left to the others, unless every step reads this one), else what was left longest ago."""
+        """A block for global attention: from VRAM while blocks there hold nothing worth keeping (KEEP of them are left to the others, or LEAST if every step reads this one), else what was left longest ago."""
         a, b = v._cached_head, r.fake_free_list_head.next_free_block
-        if not r.num_free_blocks or v.num_free_blocks - self.kept > (0 if self.short else KEEP): return self.gone(v.popleft())
-        if a is None or v.num_free_blocks <= KEEP or self.when.get(b.block_id, 0) <= self.when.get(a.block_id, 0): return self.gone(r.popleft())
+        if not r.num_free_blocks or v.num_free_blocks - self.kept > max(LEAST if self.short else KEEP, self.left): return self.gone(v.popleft())
+        if a is None or v.num_free_blocks <= max(KEEP, self.left) or self.when.get(b.block_id, 0) <= self.when.get(a.block_id, 0): return self.gone(r.popleft())
         v.remove(a); return self.gone(a)
     def gone(self, b):
         if self.when.pop(b.block_id, 0) and b.block_id < self.vram: self.kept -= 1
@@ -83,6 +87,7 @@ def split(co, log):
             free = [b for b in blocks if b.ref_cnt == 0 and not b.is_null]; x = sum(b.block_id < vram for b in free); v -= x; r -= len(free) - x
             if i in need: g -= len(free)
             else: w -= len(free)
+        q.left = max(w, 0)
         return t if w <= v and g <= max(v - max(w, 0) - KEEP, 0) + r else pool.num_gpu_blocks + 1
     co.get_num_blocks_to_allocate = total
 def order(co):
@@ -119,6 +124,26 @@ def order(co):
     co.allocate_new_computed_blocks = hit(co.allocate_new_computed_blocks); co.cache_blocks = cache(co.cache_blocks); co.remove_skipped_blocks = skip(co.remove_skipped_blocks); co.free = free(co.free); co.pop_blocks_for_free = free(co.pop_blocks_for_free)
     for m in co.single_type_managers:
         if hasattr(m, "num_retained_tokens"): m._remove_blocks_in_range = remove(m, m._remove_blocks_in_range)
+def turns(S):
+    """While a long prompt is read, 8,192 tokens at a time, every other request got one step per piece, which takes seconds. After a
+    piece now come TURNS steps without prompts, fewer after a smaller one, if there is anything to generate. And while other requests
+    wait or are read too, one prompt gets at most 3/4 of a step: a short message had to wait for the end of the long prompt."""
+    def make(f):
+        def g(self, throttle_prefills=False):
+            left = getattr(self, "hia_turns", 0)
+            c = self.scheduler_config; more = self.get_request_counts()[1] + sum(r.is_prefill_chunk for r in self.running) > 1
+            if not hasattr(self, "hia_cap"): self.hia_cap = c.long_prefill_token_threshold
+            c.long_prefill_token_threshold = self.hia_cap or (c.max_num_batched_tokens * 3 // 4 if more else 0)
+            if left > 0:
+                self.hia_turns = left - 1; bound, self.prefill_capacity_bound = self.prefill_capacity_bound, False
+                try: out = f(self, True)
+                finally: self.prefill_capacity_bound = bound
+            else: out = f(self, throttle_prefills)
+            most = max(out.num_scheduled_tokens.values(), default=0)      # a request that generates has 16
+            if most >= 256: self.hia_turns = -(-TURNS * out.total_num_scheduled_tokens // c.max_num_batched_tokens)
+            return out
+        return g
+    wrap(S, "schedule", make)
 def install():
     if RAM <= 0: return
     from vllm.logger import init_logger
@@ -162,3 +187,6 @@ def install():
         def g(self, *a, **k): f(self, *a, **k); split(self, log); order(self)
         return g
     wrap(kv_cache_coordinator.KVCacheCoordinator, "__init__", init)
+    if TURNS > 0:
+        from vllm.v1.core.sched.scheduler import Scheduler
+        turns(Scheduler)

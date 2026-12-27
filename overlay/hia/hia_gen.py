@@ -36,8 +36,8 @@ _ctl_dev, _last, _now, _on = None, [], 0, False           # shared by all layers
 _graph, parts = True, None                                # the step before was a captured graph; of a step in pieces: (first row, end, cells, prompt?, request) of each sequence
 def reset(device, count=int(os.environ.get("VLLM_HIA_TG_LAYERS", "13")), cells=262144):
     """Before a KV cache is made: forget the layers of the one before. Memory must not come from the pool of a captured graph."""
-    global _ctl_dev, _last, _on
-    _layers.clear(); _slots[:] = [Slot(i) for i in range(SLOTS)]; _last, _on = [], False
+    global _ctl_dev, _last, _on, _near
+    _near = None; hia._lent.clear(); _layers.clear(); _slots[:] = [Slot(i) for i in range(SLOTS)]; _last, _on = [], False
     if ON and _ctl_dev is None: _ctl_dev = torch.zeros(SLOTS, 4, dtype=torch.int32, device=device)
     while ON and len(_pool) < count:
         L = Layer(); L.room = ROOM; n = L.n = (cells + C - 1) // C + L.room * 8 + 32
@@ -54,6 +54,39 @@ def layer(k, v, ks, vs, table, lens, scale):              # the pointers for the
     if L.table is None or (torch.cuda.is_current_stream_capturing() and (table.data_ptr() != L.table.data_ptr() or len(table) > len(L.table))): L.table = table
     L.k, L.v, L.ks, L.vs, L.scale = k, v, ks, vs, scale
     return L.ctl.data_ptr(), L.sel.data_ptr(), L.bias.data_ptr(), L.q.data_ptr(), SLOTS, L.n
+class Near:
+    """For a KV cache partly in RAM (hia_ram.py): a request below MIN reads all of its cells in every step. Its whole blocks in RAM are
+    copied once, to blocks lent by the pool for long ones (hia.py, Pool), and the block table of the step points there. What is written
+    goes to the block itself. Blocks for which there is no room are read from RAM."""
+    def __init__(self, first, start, n): self.first, self.free, self.of = first, list(range(start + n - 1, start - 1, -1)), {}
+    def drop(self, req):
+        mine = self.of.pop(req)[1]; self.free += mine; hia._lent.difference_update(mine)
+        for p in hia._pools.values(): p.back(mine)
+    def step(self, layers, tables, rows):                 # rows: (place in the step, request, blocks written for good)
+        live = {req: n for _, req, n in rows}
+        for req in [r for r, (ids, _) in self.of.items() if live.get(r, -9) < len(ids) - 1]: self.drop(req)      # ended, or begun anew
+        for s, req, n in rows:
+            ids, mine = self.of.get(req, (None, []))
+            if ids is None or len(ids) < n:
+                new = tables[s, len(ids) if ids is not None else 0: n].clone(); far = (new >= self.first).nonzero()[:, 0][: len(self.free)]
+                if len(far):
+                    to = [self.free.pop() for _ in range(len(far))]; mine = mine + to; hia._lent.update(to)
+                    for p in hia._pools.values(): p.lend(to)
+                    to = torch.tensor(to, device=new.device); src = new[far].long()
+                    for L in layers:
+                        m = hia.pages(L.k, L.k.shape[1] * hia.CELL)[:, 0]
+                        for a, b in zip(src.split(32), to.split(32)): m[b] = m[a]
+                    new[far] = to.int()
+                ids = new if ids is None else torch.cat([ids, new]); self.of[req] = ids, mine
+            if mine: tables[s, :len(ids)] = ids
+_near = None
+def near(batch, ids, at, least):
+    global _near
+    from vllm.v1.core import hia_ram
+    if not hia_ram.first or not hia_ram.NEAR or not _layers: return
+    if _near is None: _near = Near(hia_ram.first, hia_ram.first - hia_ram.POOL, hia_ram.NEAR)
+    ends = [int(batch.seq_lens_cpu_upper_bound[s]) for s in range(len(ids))]; layers = list(_layers.values())      # up to two steps of 16 rows may be on their way
+    _near.step(layers, layers[0].table, [(s, req, max(ends[s] - int(at[s + 1] - at[s]) - 48, 0) // layers[0].k.shape[1]) for s, req in enumerate(ids) if ends[s] < least and s < len(layers[0].table)])
 def off():
     """For a step that runs without the captured graph: everything is read. The tables stay, the queries it leaves are not used."""
     global _on, _last
@@ -81,7 +114,8 @@ def before_step(runner, batch, dummy, graph=True):
     if not ON: return
     if CTL: control()
     if dummy or MIN <= 0: return off()
-    here = set(ids); _now += 1; least = max(MIN, OPEN * C + 4096); rows = [[0] * 4 for _ in range(SLOTS)]; todo = []
+    least = max(MIN, OPEN * C + 4096); near(batch, ids, at, least)
+    here = set(ids); _now += 1; rows = [[0] * 4 for _ in range(SLOTS)]; todo = []
     seen = {req: i for i, req in enumerate(_last[:SLOTS]) if _graph or all(i in L.saved for L in _layers.values())}        # their queries are there
     if not FIRST and not _graph: seen = {}
     for L in _layers.values(): L.saved.clear()

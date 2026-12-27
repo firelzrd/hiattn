@@ -24,6 +24,7 @@ start builds the kernels with the `nvcc` of the image (`scripts/build_hia.sh`), 
 | `HIA_RAM` | `0` | GiB of RAM per GPU for the KV cache of the 13 layers, used when the VRAM is full (below); only with `HIA=1` |
 | `HIA_RAM_KEEP` | `320` | blocks of VRAM that these layers leave to the others |
 | `HIA_RAM_POOL` | 128 + 128 per slot | blocks of VRAM for copies of what was read lately from RAM |
+| `VLLM_HIA_PP_TURNS` | `8` | with `HIA_RAM`: steps for the other requests after every 8,192 tokens of a prompt; `0`: as in vLLM (to change it, set it in the container) |
 | `IMAGES` | `4` | images per request; `0` does not load the vision tower and leaves 2 GiB more for the KV cache |
 | `UTIL` | `0.90` with `HIA=1` | HIA takes memory that vLLM does not plan for: leave room |
 
@@ -64,10 +65,15 @@ blocks, once the VRAM is used up except for `HIA_RAM_KEEP` blocks; the other lay
   prompts again from the start. Kept are the windows where a prompt went on from the cache, where it left a prefix shared with
   others, and at its end.
 - Below the length at which generation uses HIA, every step reads all cells. Such requests get VRAM as long as blocks there
-  hold nothing worth keeping; longer ones leave `HIA_RAM_KEEP` of these blocks to the other layers.
+  hold nothing worth keeping and 2/5 of `HIA_RAM_KEEP` are left; longer ones leave all of `HIA_RAM_KEEP` to the other layers.
+- What such a request has in RAM is copied once to blocks that the pool below lends, at most 256 of 448 tokens each, and read
+  there. The values are the same (`tests/gpu_hia_ram.py`). What does not fit is read from RAM in every step.
+- While a long prompt is read, the others get 8 steps after every 8,192 tokens, and new requests a quarter of each piece.
+  Measured with Q8_0 and trees of drafts, a prompt of 90k: a short message sent meanwhile is answered after 4.8 s in place of
+  20, two generating requests take 2.5 steps/s each in place of 0.55, and the prompt takes 28.2 s in place of 25.3.
 - Measured with Q8_0: 4 conversations of 30k to 40k tokens, a prompt of 200k, then the next turn of all 4 at the same time.
   They read 110098 tokens again and were done after 49.0 s before, 1234 tokens and 2.7 s now, with the same replies. With 8
-  conversations of 20k to 45k the VRAM is too small for all: about 20k tokens of each are then read from RAM in every step
+  conversations of 20k to 45k the VRAM is too small for all: about 20k tokens of each are then in RAM, more than the copies can hold
   (simulated, `tests/test_hia_order_cpu.py`).
 - The chunks opened lately stay in a pool in VRAM, so that a choice copies only what is new from RAM. The results are the
   same, bit for bit, as without the pool (`tests/gpu_hia_ram.py`).
