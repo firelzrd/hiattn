@@ -24,6 +24,7 @@ start builds the kernels with the `nvcc` of the image (`scripts/build_hia.sh`), 
 | `HIA_RAM` | `0` | GiB of RAM per GPU for the KV cache of the 13 layers, used when the VRAM is full (below); only with `HIA=1` |
 | `HIA_RAM_KEEP` | `320` | blocks of VRAM that these layers leave to the others |
 | `HIA_RAM_POOL` | 128 + 128 per slot | blocks of VRAM for copies of what was read lately from RAM |
+| `VLLM_HIA_RAM_PARK` | `128` | with `HIA_RAM`: blocks of VRAM to keep unused by moving what waiting conversations have there to RAM; `0`: nothing moves, it is lost (to change it, set it in the container) |
 | `VLLM_HIA_PP_TURNS` | `8` | with `HIA_RAM`: steps for the other requests after every 8,192 tokens of a prompt; `0`: as in vLLM (to change it, set it in the container) |
 | `IMAGES` | `4` | images per request; `0` does not load the vision tower and leaves 2 GiB more for the KV cache |
 | `UTIL` | `0.90` with `HIA=1` | HIA takes memory that vLLM does not plan for: leave room |
@@ -60,10 +61,16 @@ same address range, so that vLLM and the kernels use them like the others. Only 
 blocks, once the VRAM is used up except for `HIA_RAM_KEEP` blocks; the other layers read all of their cells in every step.
 
 - Generation reads RAM only when a choice is made, every 8 steps, and for the cells after the last whole block.
-- When the cache is full, what a request has left behind its sliding windows is given away first, then what was left longest
-  ago, in VRAM or RAM. In the order of vLLM, one long prompt took the windows of all other conversations, which then read their
-  prompts again from the start. Kept are the windows where a prompt went on from the cache, where it left a prefix shared with
-  others, and at its end.
+- A conversation goes on from one place only, the end of its last prompt, and needs all layers there. Its sliding windows are
+  only about 20 blocks, but without them the prompt is read again from the start, whatever is left of the 13 layers. So what a
+  request leaves in the cache is one unit: when the conversation goes on, its last unit is given away first; when a unit loses a
+  block, the rest goes too; and among the units the one left longest ago goes first. What a request has left behind its sliding
+  windows goes before all of them, except at the end of a beginning that several conversations share.
+- What waiting conversations have in VRAM moves to RAM: a few blocks before each step while fewer than `VLLM_HIA_RAM_PARK` are
+  unused, and otherwise at the moment another request is given the block. When a conversation goes on, its sliding windows return
+  to VRAM, since every step reads all of them. The values stay the same bit for bit.
+- How much RAM: in a replay of one day with up to four agents at once, `HIA_RAM=6` read almost nothing again; with twice the agents nothing was
+  read again from 6, and with three times almost nothing from 9 (on two GPUs that is 18 GiB of RAM).
 - Below the length at which generation uses HIA, every step reads all cells. Such requests get VRAM as long as blocks there
   hold nothing worth keeping and 2/5 of `HIA_RAM_KEEP` are left; longer ones leave all of `HIA_RAM_KEEP` to the other layers.
 - What such a request has in RAM is copied once to blocks that the pool below lends, at most 256 of 448 tokens each, and read

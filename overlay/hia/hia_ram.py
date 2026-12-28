@@ -10,6 +10,7 @@ POOL = int(os.environ.get("VLLM_HIA_RAM_POOL") or 128 + 128 * int(os.environ.get
 SHORT = int(os.environ.get("VLLM_HIA_TG", "0").split(",")[0]) or 1 << 40      # generation reads all cells in every step below this many tokens (hia_gen.py)
 NEAR = min(int(os.environ.get("VLLM_HIA_RAM_NEAR", "256")), POOL * 2 // 5)     # of these, the most that are lent for whole copies of what short conversations have in RAM (hia_gen.py, Near)
 TURNS = int(os.environ.get("VLLM_HIA_PP_TURNS", "8"))      # steps for the others after 8,192 tokens of a prompt; 0: as vLLM
+PARK = int(os.environ.get("VLLM_HIA_RAM_PARK", "128"))     # blocks of VRAM to keep unused: what waiting conversations have there moves to RAM; 0: it is lost when others need the place
 first = 0                                                 # in a worker: the first block in RAM
 _host = False
 def wrap(owner, name, make): setattr(owner, name, make(getattr(owner, name)))
@@ -20,6 +21,7 @@ class Queue:
         self.when, self.now, self.kept = {}, 0, 0           # by free block worth keeping: when it was freed; how many of them are in VRAM
         self.short = False                                  # the request asking now is one that reads all of its cells in every step
         self.left = 0                                       # what the other layers of the request asking now will take from the VRAM in this step
+        self.need = 0                                       # and what its layers with global attention will take, from VRAM or RAM
         self.passed = frozenset()                           # blocks to give away before all others that are in the prefix cache
     def of(self, b): return self.parts[b.block_id >= self.vram]
     @property
@@ -87,7 +89,7 @@ def split(co, log):
             free = [b for b in blocks if b.ref_cnt == 0 and not b.is_null]; x = sum(b.block_id < vram for b in free); v -= x; r -= len(free) - x
             if i in need: g -= len(free)
             else: w -= len(free)
-        q.left = max(w, 0)
+        q.left, q.need = max(w, 0), max(g, 0)
         return t if w <= v and g <= max(v - max(w, 0) - KEEP, 0) + r else pool.num_gpu_blocks + 1
     co.get_num_blocks_to_allocate = total
 def order(co):
@@ -124,6 +126,133 @@ def order(co):
     co.allocate_new_computed_blocks = hit(co.allocate_new_computed_blocks); co.cache_blocks = cache(co.cache_blocks); co.remove_skipped_blocks = skip(co.remove_skipped_blocks); co.free = free(co.free); co.pop_blocks_for_free = free(co.pop_blocks_for_free)
     for m in co.single_type_managers:
         if hasattr(m, "num_retained_tokens"): m._remove_blocks_in_range = remove(m, m._remove_blocks_in_range)
+class Unit:
+    """The blocks that a finished request left in the prefix cache, with their hashes, and the end of its prompt."""
+    __slots__ = ("blocks", "end", "when", "rid", "shared")
+    def __init__(self, end, when, rid, shared=False): self.blocks, self.end, self.when, self.rid, self.shared = {}, end, when, rid, shared
+def units(co):
+    """A conversation goes on from one place only, and needs all layers there: without its windows, 20 blocks, its global layers are worth
+    nothing, and the other way round. So what a request leaves is one unit. When the conversation goes on, what is left of its last unit
+    is given away first; many short turns of one conversation pushed out the windows of the others. When a unit loses a block, the rest
+    goes too. And a block that others need in VRAM is not lost: what it holds moves to RAM.
+    Among whole conversations the one left longest ago goes first: seconds to read it again per block are the same for all."""
+    from vllm.v1.core.kv_cache_utils import get_group_id
+    pool, q, ms = co.block_pool, co.block_pool.free_block_queue, co.single_type_managers; size = ms[0].block_size; owner, slid, fresh, home, lost = {}, {}, {}, set(), []
+    narrow = {i for i, g in enumerate(co.kv_cache_config.kv_cache_groups) if not is_wide(g)}
+    co.hia_units = count = dict(replaced=0, killed=0, parked=0, back=0)
+    def drop(u):
+        for i, (b, h) in u.blocks.items():
+            if owner.get(i) is not u: continue
+            del owner[i]
+            if b.ref_cnt or b.block_hash != h or b.prev_free_block is None: continue
+            q.take(b); q.passed = {i}; q.append_n([b]); q.passed = frozenset()
+        u.blocks = {}
+    def own(u, blocks):
+        for b in blocks:
+            if b.is_null or b.block_hash is None: continue
+            o = owner.get(b.block_id)
+            if o is not None and o.shared: o.when = u.when; continue
+            if o is not None: o.blocks.pop(b.block_id, None)
+            u.blocks[b.block_id] = (b, b.block_hash); owner[b.block_id] = u
+    def hit(f):
+        def g(*a, **k):
+            r = f(*a, **k); rid = k.get("request_id") or a[0]; n = k.get("num_local_computed_tokens") or 0; seen = set(); last = set()
+            for m in ms:                                      # who left the last blocks found? The first ones may be from others with the same beginning
+                b = m.req_to_blocks.get(rid, ())[n // size - 1:n // size] if n else (); last |= {owner[x.block_id].rid for x in b if x.block_id in owner}
+            for m in ms:
+                for b in m.req_to_blocks.get(rid, ()):
+                    u = None if b.is_null else owner.get(b.block_id)
+                    if u is not None and not u.shared: seen.add(u); del owner[b.block_id]; u.blocks.pop(b.block_id, None)
+            on = [u for u in seen if u.rid in last and n + 2 * size > u.end]      # the same conversation goes on
+            fresh[rid] = not on
+            for u in on: count["replaced"] += 1; drop(u)
+            return r
+        return g
+    def slide(m, f):
+        def g(rid, a, z):
+            blocks = m.req_to_blocks.get(rid, ()); x = [b for b in blocks[a:min(z, len(blocks))] if not b.is_null and b.block_hash is not None]; r = f(rid, a, z)
+            if x: slid.setdefault(rid, []).extend(x)
+            return r
+        return g
+    def free(f):
+        def g(request, *a, **k):
+            rid = request.request_id; home.discard(rid); early = slid.pop(rid, []); last = [b for m in ms for b in m.req_to_blocks.get(rid, ())]; j = request.shared_prefix_boundary if fresh.pop(rid, True) else 0
+            r = f(request, *a, **k)
+            if j and request.num_prompt_tokens - j > 2 * size:        # windows at the end of a beginning shared by several: kept for the next of them
+                early = [b for b in early if b.block_hash is not None]; own(Unit(j, q.now, rid, True), early)
+            else: own(Unit(request.num_prompt_tokens, q.now, rid), early)
+            own(Unit(request.num_prompt_tokens, q.now, rid), last); return r
+        return g
+    def gone(f):
+        def g(b):
+            u = owner.pop(b.block_id, None)
+            if u is not None:
+                u.blocks.pop(b.block_id, None)
+                if not move(b, u): lost.append(u)
+            return f(b)
+        return g
+    def pop(f):
+        def g(n):
+            r = f(n)
+            while lost:
+                u = lost.pop(); count["killed"] += bool(u.blocks); drop(u)
+            return r
+        return g
+    def move(b, u):
+        """A block in VRAM is given to someone else: what it holds goes to RAM in the same step, before the block is cleared (saved) and written.
+        Not if the RAM is needed by the request that asks, or holds only what was left later."""
+        r = q.parts[1]
+        if not PARK or b.block_id >= q.vram or b.block_hash is None or r.num_free_blocks <= q.need: return False
+        d = r.fake_free_list_head.next_free_block; w = owner.get(d.block_id)
+        if w is not None and w.when >= u.when: return False
+        r.popleft(); q.gone(d); pool._maybe_evict_cached_block(d); d.ref_cnt = 1; pool.move_block_hashes(b, d)
+        u.blocks[d.block_id] = (d, d.block_hash); owner[d.block_id] = u; q.moves.append((b, d)); count["parked"] += 1; return True
+    def park():
+        """Before a step: blocks of the conversations left longest ago move to RAM, a few at a time, so that VRAM is unused when windows
+        return (back). Windows first, but global layers are read in RAM as long as the next turn lasts."""
+        v, r = q.parts; b = v._cached_head; todo, wide = [], []; n = min(PARK - v.num_free_blocks + q.kept, 96)
+        while b is not None and b is not v.fake_free_list_tail and len(todo) < n:
+            u = owner.get(b.block_id)
+            if u is not None and b.block_hash is not None: (todo if get_group_id(b.block_hash) in narrow else wide).append((b, u))
+            b = b.next_free_block
+        todo += wide[:n - len(todo)]
+        for b, u in todo:
+            d = r.fake_free_list_head.next_free_block; w = owner.get(d.block_id)
+            if not r.num_free_blocks or owner.get(b.block_id) is not u or (w is not None and w.when >= u.when): break      # RAM holds only what is worth more
+            q.wide = True; r.popleft(); q.gone(d); q.wide = False; pool._maybe_evict_cached_block(d); d.ref_cnt = 1
+            while lost: drop(lost.pop())
+            if owner.get(b.block_id) is not u: d.ref_cnt = 0; r.append_n([d]); break
+            q.take(b); b.ref_cnt = 1; pool.move_block_hashes(b, d); del owner[b.block_id]; u.blocks.pop(b.block_id); u.blocks[d.block_id] = (d, d.block_hash); owner[d.block_id] = u
+            ms[0]._pending_cow_copies.append((b, d)); count["parked"] += 1
+    def copies(pairs):
+        """The moves of this step, and the blocks to hold until they are done. All copies of a step run at once: a block that was to be moved
+        and then became the target of another copy is not moved."""
+        target = {x[1] for x in pairs}; out = []
+        for b, d in q.moves:
+            if b.block_id not in target: out.append((b, d)); continue
+            u = owner.pop(d.block_id, None); pool._maybe_evict_cached_block(d); pool.free_blocks([d])
+            if u is not None: u.blocks.pop(d.block_id, None); drop(u)
+        q.moves.clear(); return out
+    def back(f):
+        def g(request_id, *a, **k):
+            """A conversation goes on: its windows return to VRAM, because every step reads all of them. Once, before the runner gets the
+            numbers of its blocks; not those whose copy to RAM runs in this very step, nor for a place that holds something."""
+            r = f(request_id, *a, **k)
+            if request_id not in fresh or request_id in home: return r
+            home.add(request_id); v = q.parts[0]; busy = {d.block_id for m in ms for _, d in m._pending_cow_copies} | {d.block_id for _, d in q.moves}
+            todo = [(m, i, b) for j, m in enumerate(ms) if j in narrow for i, b in enumerate(m.req_to_blocks.get(request_id, ())) if not b.is_null and b.block_id >= q.vram and b.block_id not in busy]
+            for m, i, b in todo[:max(v.num_free_blocks - q.kept, 0)]:
+                d, = pool.get_new_blocks(1)
+                if b.ref_cnt == 1 and b.block_hash is not None and b.block_id not in owner: pool.move_block_hashes(b, d)
+                m._apply_cow(request_id, i, b, d); count["back"] += 1
+            return r
+        return g
+    def take(b): q.of(b).remove(b); plain(b)
+    plain = q.gone; q.take = q.remove = take; q.gone = gone(q.gone); q.popleft_n = pop(q.popleft_n); q.moves, q.copies, q.park = [], copies, park
+    for m in ms:
+        if hasattr(m, "num_retained_tokens"): m._remove_blocks_in_range = slide(m, m._remove_blocks_in_range)
+    co.allocate_new_computed_blocks = hit(co.allocate_new_computed_blocks); co.free = free(co.free); co.pop_blocks_for_free = free(co.pop_blocks_for_free)
+    if PARK > 0: co.allocate_new_blocks = back(co.allocate_new_blocks)
 def turns(S):
     """While a long prompt is read, 8,192 tokens at a time, every other request got one step per piece, which takes seconds. After a
     piece now come TURNS steps without prompts, fewer after a smaller one, if there is anything to generate. And while other requests
@@ -144,6 +273,16 @@ def turns(S):
             return out
         return g
     wrap(S, "schedule", make)
+def saved(f, caches, num_blocks):
+    """The runner fills blocks that were given out with zeros, then runs the copies of the step. What a block held must be in RAM before that."""
+    from vllm.v1.worker.utils import copy_kv_cache_blocks_inplace
+    def g(out):
+        zero = set(out.new_block_ids_to_zero or ()); pairs = out.kv_cache_block_copies or []; early = [x for x in pairs if x.src_block_id in zero]
+        if not early: return f(out)
+        copy_kv_cache_blocks_inplace(caches(), num_blocks(), early); out.kv_cache_block_copies = [x for x in pairs if x.src_block_id not in zero] or None
+        try: return f(out)
+        finally: out.kv_cache_block_copies = pairs
+    return g
 def install():
     if RAM <= 0: return
     from vllm.logger import init_logger
@@ -176,7 +315,8 @@ def install():
     def extend(f):
         def g(runner, config, num_blocks):
             global first
-            first = runner.extensible_kv_cache.hia_vram = num_blocks - RAM // runner.extensible_kv_cache.bytes_per_block; return f(runner, config, num_blocks)
+            first = runner.extensible_kv_cache.hia_vram = num_blocks - RAM // runner.extensible_kv_cache.bytes_per_block
+            runner.update_requests = saved(runner.update_requests, lambda: [*runner.kv_caches, *runner.replayssm_block_copy_tensors], lambda: runner.kv_cache_config.num_blocks); return f(runner, config, num_blocks)
         return g
     for name, make in (("measure_kv_cache_blocks", measure), ("extend_kv_cache", extend)):
         new = make(getattr(X, name))
@@ -184,9 +324,25 @@ def install():
             if hasattr(m, name): setattr(m, name, new)
     wrap(gpu_worker.Worker, "determine_available_memory", lambda f: lambda self, *a, **k: f(self, *a, **k) + RAM)
     def init(f):
-        def g(self, *a, **k): f(self, *a, **k); split(self, log); order(self)
+        def g(self, *a, **k): f(self, *a, **k); split(self, log); order(self); units(self)
         return g
     wrap(kv_cache_coordinator.KVCacheCoordinator, "__init__", init)
-    if TURNS > 0:
-        from vllm.v1.core.sched.scheduler import Scheduler
-        turns(Scheduler)
+    from vllm.v1.core.sched.scheduler import Scheduler
+    if TURNS > 0: turns(Scheduler)
+    from vllm.v1.core.kv_cache_manager import KVCacheManager
+    from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
+    def take(f):
+        def g(self):
+            pairs, held = f(self); q = self.block_pool.free_block_queue
+            if not getattr(q, "moves", None): return pairs, held
+            more = q.copies(pairs); return pairs + [KVCacheBlockCopy(b.block_id, d.block_id) for b, d in more], held + [d for _, d in more]
+        return g
+    wrap(KVCacheManager, "take_kv_cache_block_copies", take)
+    if PARK > 0:
+        def schedule(f):
+            def g(self, *a, **k):
+                q = self.kv_cache_manager.block_pool.free_block_queue
+                if hasattr(q, "park") and (self.running or self.waiting) and q.parts[0].num_free_blocks - q.kept < PARK: q.park()
+                return f(self, *a, **k)
+            return g
+        wrap(Scheduler, "schedule", schedule)
