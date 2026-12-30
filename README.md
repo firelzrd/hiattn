@@ -13,7 +13,14 @@ HIA is a method, not one program. This repository holds an implementation for ea
 | [`hia-vllm`](https://github.com/firelzrd/hiattn/tree/hia-vllm) | [vLLM](https://github.com/vllm-project/vllm), through the recipe [Muse-Glimmer-1.5-30B-vLLM-2x-RTX3090](https://github.com/tonyd2wild/Muse-Glimmer-1.5-30B-vLLM-2x-RTX3090) | NVIDIA, tested on two RTX 3090s | Muse-Glimmer-1.5-30B | yes, four by default |
 | [`hia-gufo`](https://github.com/firelzrd/hiattn/tree/hia-gufo) | [Gufo](https://github.com/gufo-org/gufo), through its [Muse Glimmer extension](https://github.com/franzmoca/muse-glimmer-gufo-extension) | AMD, tested on a Radeon 8060S | Muse-Glimmer-1.5-30B | yes |
 
-HIA is off by default in all of them.
+HIA is off by default in these four.
+
+**For everyday use**, two more branches add what makes a server practical, with everything on by default:
+
+| Branch | Built on | Adds |
+|---|---|---|
+| [`hia-vllm-plus`](https://github.com/firelzrd/hiattn/tree/hia-vllm-plus) | `hia-vllm` | 8-bit weights, KV cache in RAM and trees of drafts as the default settings; the trees make generation 17 to 33% faster |
+| [`hia-gufo-plus`](https://github.com/firelzrd/hiattn/tree/hia-gufo-plus) | `hia-gufo` | trees of drafts, which make one request 16 to 32% faster and are worth less with several at once |
 
 ## Results at a glance
 
