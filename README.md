@@ -1,6 +1,6 @@
 # hiattn: HIA (Hierarchical Indexed Attention)
 
-[Paper (English, PDF)](https://github.com/firelzrd/hiattn/releases/latest/download/hia_en.pdf) | [Paper (Japanese, PDF)](https://github.com/firelzrd/hiattn/releases/latest/download/hia_ja.pdf) | [Models (Hugging Face)](https://huggingface.co/collections/firelzrd/hia-hierarchical-indexed-attention-6b274da0021e7a0c44bd673e) | [All results](docs/results.md)
+[Paper (English, PDF)](https://github.com/firelzrd/hiattn/releases/latest/download/hia_en.pdf) | [Paper (Japanese, PDF)](https://github.com/firelzrd/hiattn/releases/latest/download/hia_ja.pdf) | [Models (Hugging Face)](https://huggingface.co/collections/firelzrd/hia-hierarchical-indexed-attention-6b274da0021e7a0c44bd673e) | [All results](docs/results.md) | [What each edition has](docs/features.md)
 
 HIA makes long contexts faster in LLM inference engines, on NVIDIA and AMD GPUs, with no training and no conversion of the model. Full attention reads every cell of the KV cache for every token. HIA keeps an index of the older cells, reads exactly only the cells that matter for the token, and lets summaries stand in for the rest, in the same softmax. In llama.cpp, QEngine and vLLM, older cells can also be in RAM when VRAM runs short.
 
@@ -21,6 +21,8 @@ HIA is off by default in these four.
 |---|---|---|
 | [`hia-vllm-plus`](https://github.com/firelzrd/hiattn/tree/hia-vllm-plus) | `hia-vllm` | 8-bit weights, KV cache in RAM and trees of drafts as the default settings; the trees make generation 17 to 33% faster |
 | [`hia-gufo-plus`](https://github.com/firelzrd/hiattn/tree/hia-gufo-plus) | `hia-gufo` | trees of drafts, which make one request 16 to 32% faster and are worth less with several at once |
+
+No edition has all of the design yet. [What each edition has](docs/features.md) compares them part by part.
 
 ## Results at a glance
 
