@@ -19,7 +19,7 @@ HIA is off by default in these four.
 
 | Branch | Built on | Adds |
 |---|---|---|
-| [`hia-vllm-plus`](https://github.com/firelzrd/hiattn/tree/hia-vllm-plus) | `hia-vllm` | 8-bit weights, KV cache in RAM and trees of drafts as the default settings; the trees make generation 17 to 33% faster |
+| [`hia-vllm-plus`](https://github.com/firelzrd/hiattn/tree/hia-vllm-plus) | `hia-vllm` | 8-bit weights, KV cache in RAM and trees of drafts as the default settings; the trees make generation 17 to 33% faster. Also 6-bit weights, with images, and a KV cache saved to files by name |
 | [`hia-gufo-plus`](https://github.com/firelzrd/hiattn/tree/hia-gufo-plus) | `hia-gufo` | trees of drafts, which make one request 16 to 32% faster and are worth less with several at once |
 
 No edition has all of the design yet. [What each edition has](docs/features.md) compares them part by part.
