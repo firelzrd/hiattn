@@ -92,6 +92,12 @@ def off():
     global _on, _last
     if _on: _ctl_dev.zero_(); _on = False
     _last = []
+def long(states, reqs):
+    """The requests of a step that generate from so much text that they need a slot. The slots go to the first rows of a step, so
+    these come before the short ones (model_runner.py); else a few short requests that came earlier leave them to read everything."""
+    if not ON or MIN <= 0: return frozenset()
+    least = max(MIN, OPEN * C + 4096); at = states.req_id_to_index
+    return frozenset(r for r, n in reqs.items() if int(states.num_computed_tokens_np[at[r]]) + n >= least)
 def slot_of(req, here):
     """The slot of a request; else one that is free or whose request has not run for longest."""
     for S in _slots:

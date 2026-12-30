@@ -174,7 +174,7 @@ about codes that are not, answered at once without reasoning (`logp`: of the rig
 ## Limits
 
 - Only for this model and recipe: 16 query heads per KV head on each GPU, 128 dimensions per head, int8 per token and head.
-- Requests beyond `HIA_SLOTS` generate with full attention. While a long prompt is read, the other requests get a few tokens per
+- Requests beyond `HIA_SLOTS` generate with full attention. Long requests get the slots before short ones, whatever came first. While a long prompt is read, the other requests get a few tokens per
   step of up to `MAX_BATCHED` prompt tokens: with Q8 they paused for up to 5.6 s.
 - The output is an approximation, and depends on when a choice was made: the same request can give another text.
 - The settings were chosen on this model and two RTX 3090s. HIA starts at fixed lengths, which are not measured at the start.

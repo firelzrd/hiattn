@@ -1432,7 +1432,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         draft_tokens = scheduler_output.scheduled_spec_decode_tokens
         # batch_idx -> req_id
         req_ids = sort_batch_req_ids(
-            num_tokens_per_req, draft_tokens, self.decode_query_len
+            num_tokens_per_req, draft_tokens, self.decode_query_len,
+            hia_gen.long(self.req_states, num_tokens_per_req),
         )
 
         numtoks_iter = map(num_tokens_per_req.__getitem__, req_ids)
@@ -2675,12 +2676,16 @@ def sort_batch_req_ids(
     num_tokens_per_req: dict[str, int],
     draft_tokens: dict[str, list[int]],
     decode_query_len: int,
+    long: frozenset = frozenset(),
 ) -> list[str]:
     # Order verification/decode -> short_extend -> prefill;
     # split_decodes_and_prefills relies on decode-like requests leading.
+    # `long`: these go first among their like, as only the first rows can use HIA.
     key = lambda r: (
         not draft_tokens.get(r),
+        bool(draft_tokens.get(r)) and r not in long,
         (num := num_tokens_per_req[r]) != decode_query_len,
         num,
+        r not in long,
     )
     return sorted(num_tokens_per_req, key=key)
