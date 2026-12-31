@@ -37,6 +37,8 @@ Executor::Executor(const DeviceModel& model, std::uint32_t max_rows,
   const Config& c = model.config;
   if (max_rows == 0 || max_logit_rows == 0 || max_context == 0)
     throw std::invalid_argument("muse_glimmer: empty executor");
+  if (Hia().On() && c.qat_rounding)
+    HiaCalibrate(c.num_kv_heads, max_context, max_rows);
   const std::size_t widest = std::max({c.hidden_size, c.ffn_size, c.QDim()});
   // The first pass measures, the second assigns.
   std::uint8_t* base = nullptr;

@@ -9,7 +9,8 @@ into Gufo's OpenAI-compatible server, with its own HIP kernels for `gfx1151`.
 - **Meta's INT4 as released.** It reads the packed safetensors directly, without
   conversion, and applies the rounding the model was trained with.
 - **Fast decoding.** Meta's DFlash2 drafter proposes up to 15 tokens at a time.
-  Replies are identical to plain decoding, greedy or seeded.
+  Replies are identical to plain decoding, greedy or seeded, where HIA is not
+  used.
 - **A complete server.** Gufo's text API with reasoning, native tool calls, JSON
   schemas, image input, and RAM and disk prompt caching.
 
@@ -24,11 +25,12 @@ Served, 400 tokens per reply
 
 Prompts are read at 748 tok/s.
 
-**This branch adds [HIA](https://github.com/firelzrd/hiattn)**, an optional
-training-free sparse attention for long contexts. At 241k tokens a decode step
-takes 85 ms instead of 109, and prompts are read 1.5 times as fast. It is off by
-default; see [docs/HIA.md](docs/HIA.md). Questions about HIA go to
-[that repository](https://github.com/firelzrd/hiattn/issues).
+**This branch adds [HIA](https://github.com/firelzrd/hiattn)**, a training-free
+sparse attention for long contexts, on by default. At 241k tokens a decode step
+takes 85 ms instead of 109, and prompts are read 1.5 times as fast. Replies to
+long contexts can differ from those with full attention. `MUSE_GLIMMER_HIA=0`
+and `MUSE_GLIMMER_HIA_PROMPT=0` turn it off; see [docs/HIA.md](docs/HIA.md).
+Questions about HIA go to [that repository](https://github.com/firelzrd/hiattn/issues).
 
 Maintainer of the extension: Francesco Moca ([@franzmoca](https://github.com/franzmoca)).
 [Report bugs here](https://github.com/franzmoca/muse-glimmer-gufo-extension/issues).

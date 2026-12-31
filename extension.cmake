@@ -120,7 +120,7 @@ _muse_glimmer_test(output_stream)
 _muse_glimmer_test(tokenizer)
 _muse_glimmer_test(vision)
 _muse_glimmer_test(weights gufo_muse_glimmer_reference)
-foreach(name IN ITEMS projection attention executor session drafter
+foreach(name IN ITEMS projection attention hia executor session drafter
     vision_encoder gguf_gpu)
   _muse_glimmer_test(${name}
     gufo_muse_glimmer_hip gufo_muse_glimmer_reference gufo_ext_hip)

@@ -11,9 +11,11 @@ Notable user-facing changes are recorded here. Versions follow `version` in
   with the drafter takes 16.9 GiB of memory there at its peak instead of 29.1,
   as pages copied to the GPU are released.
 
-* **attention:** optional HIA for long contexts, off by default
-  ([docs/HIA.md](docs/HIA.md)). It makes decoding and prompts faster and is an
-  approximation: replies differ from full attention.
+* **attention:** HIA for long contexts, on by default; `MUSE_GLIMMER_HIA=0` and
+  `MUSE_GLIMMER_HIA_PROMPT=0` turn it off ([docs/HIA.md](docs/HIA.md)). It makes
+  decoding and prompts faster and is an approximation: replies differ from full
+  attention. The length from which it is used is measured when the model is
+  loaded.
 
 ### Bug fixes
 

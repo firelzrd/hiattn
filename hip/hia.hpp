@@ -3,9 +3,10 @@
 
 // Hierarchical attention for global layers in decoding. Every few steps a
 // layer chooses, from the step's own queries, the key tiles it reads exactly;
-// all other keys take part as the means of chunks of 64. Opt-in, because a
-// row then depends on the step that chose:
-// MUSE_GLIMMER_HIA=MIN,OPEN,TILES,EVERY
+// all other keys take part as the means of chunks of 64. A row then depends
+// on the step that chose. MUSE_GLIMMER_HIA=MIN,OPEN,TILES,EVERY changes the
+// defaults, 0 turns it off. With MIN "auto", the default, the length from which
+// it is faster is measured once, when the first executor is made.
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -18,21 +19,43 @@ inline constexpr std::uint32_t kHiaChunk = 64;  ///< keys per mean
 inline constexpr std::uint32_t kHiaChunkTiles = kHiaChunk / kKeyTile;
 
 struct HiaOptions {
-  std::uint32_t min{0};       ///< keys from which it is used; 0: never
+  std::uint32_t min{49216};   ///< keys from which it is used; 0: never
   std::uint32_t open{768};    ///< chunks whose tiles are scored
   std::uint32_t tiles{2048};  ///< tiles read exactly
   std::uint32_t every{8};     ///< steps between choices
   /// The same for prompts, MUSE_GLIMMER_HIA_PROMPT=MIN,OPEN,TILES: each piece
   /// of kHiaPiece rows chooses for itself, by 16 of its rows.
-  std::uint32_t prompt_min{0};
+  std::uint32_t prompt_min{24640};
   std::uint32_t prompt_open{384};
   std::uint32_t prompt_tiles{512};
+  /// Whether HiaCalibrate is to replace min and prompt_min.
+  bool measure{true};
+  bool measure_prompt{true};
 
   [[nodiscard]] bool On() const { return min != 0 || prompt_min != 0; }
 };
 inline constexpr std::uint32_t kHiaPiece = 128;
 /// From the environment; throws std::invalid_argument when malformed.
 [[nodiscard]] const HiaOptions& Hia();
+
+/// Milliseconds of one layer at two lengths, with full attention and with HIA.
+struct HiaTimes {
+  std::uint32_t keys[2];
+  double full[2];
+  double hia[2];
+};
+/// The length from which HIA is faster, both taken as lines in the length, but
+/// not below `least`; 0 when it never is.
+[[nodiscard]] std::uint32_t HiaStart(const HiaTimes& times,
+                                     std::uint32_t least);
+/// Times passes of `rows` rows, of a prompt when they are more than
+/// kMaxGemvRows, over random keys. Throws when the device refuses.
+[[nodiscard]] HiaTimes HiaMeasure(std::uint32_t kv_heads, std::uint32_t rows);
+/// Sets the measured lengths for the process; only the first call that can use
+/// them measures. `prompt_rows` is the size of a prompt's passes. The lengths
+/// stay as they are when the device refuses.
+void HiaCalibrate(std::uint32_t kv_heads, std::uint32_t max_context,
+                  std::uint32_t prompt_rows);
 
 /// One session's state of one global layer, all device memory.
 struct HiaLayer {
