@@ -1,11 +1,14 @@
-// Inkling engine: indexed attention of the full layers in decode steps (INK_HIA=1), host side: the index of each full
+// Inkling engine: indexed attention of the full layers (on by default, INK_HIA=0: off), host side: the index of each full
 // application, when its chunks are forgotten, the sizes of a step, the launches.
 // A piece of engine.cu, included there inside struct Engine::Impl (namespace ink) after drafter.inc; not a standalone header.
-    // INK_HIA=1: on from INK_HIA_MIN cells (not given: measured, Engine::hia_calibrate). HIATTN_OPEN / HIATTN_READ: chunks opened and clusters read by a
+    // On from INK_HIA_MIN cells (not given: measured, Engine::hia_calibrate); INK_HIA=0: off, attention over all keys. HIATTN_OPEN / HIATTN_READ: chunks opened and clusters read by a
     // step of one row; k rows choose together and take k^INK_HIA_OPENX and k^INK_HIA_READX times as many (from the measured
     // overlap of the rows' own choices: 1.65 and 2.27 at 4 rows, 2.08 and 3.34 at 8)
     static bool hia_want() {
-        static const bool on = getenv("INK_HIA") && atoi(getenv("INK_HIA"));
+        static const bool on = [] {
+            const char* e = getenv("INK_HIA");
+            return !e || !*e || atoi(e) != 0;
+        }();
         return on;
     }
     static constexpr int HIA_GRAN = 4096;         // a step's launch sizes (graph key) change every so many cells
@@ -404,7 +407,7 @@
     void hia_alloc() {
         if (!hia_want() || !nkvA()) return;
         if (tpc && tpc->per_dev[dev] > 1) {
-            fprintf(stderr, "[ink] INK_HIA needs one rank per card: off\n");
+            fprintf(stderr, "[ink] indexed attention (HIA) is not used: it needs one rank per card\n");
             return;
         }
         const size_t before = dev_free_();
@@ -469,7 +472,8 @@
             hia_ensure(cur, std::max(ch, (int)MROW) + REL);
         }
         if (!tps || sh.rank == 0)
-            fprintf(stderr, "[ink] indexed attention in %d full applications from %d cells (%.2f GB)\n", n, hia_min, (before - dev_free_()) / 1e9);
+            fprintf(stderr, "[ink] indexed attention (HIA) is on in %d full applications (%.2f GB): in long contexts the replies are close to those of "
+                            "full attention, not identical; INK_HIA=0 turns it off\n", n, (before - dev_free_()) / 1e9);
     }
     static size_t dev_free_() {
         size_t f = 0, t = 0;

@@ -1,4 +1,4 @@
-// Indexed attention of the full layers (INK_HIA=1): attention over the rows that ha3::ha_choose_all listed (recent cells,
+// Indexed attention of the full layers (INK_HIA=0: off): attention over the rows that ha3::ha_choose_all listed (recent cells,
 // summaries, cells of the chosen clusters), for the G rows of a step at once. The rows of a step choose together, so the
 // list and the keys and values are read once. Included from engine.cu after kernels/attention_tb3.cuh.
 // The drafter's global layer runs through the same kernels, without bias, sink, gate and masks (R, S, P null).

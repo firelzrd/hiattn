@@ -132,13 +132,17 @@ prompt that needs its room does not wait for the copy.
 
 ## Long contexts: indexed attention (HIA)
 
-`INK_HIA=1` turns on HIA (Hierarchical Indexed Attention, [paper and llama.cpp version](https://github.com/firelzrd/hiattn)) on
+HIA (Hierarchical Indexed Attention, [paper and llama.cpp version](https://github.com/firelzrd/hiattn)) is on by default for
 the 8 full-attention applications and the drafter's global layer. Each token reads only the parts of the K/V cache
-that an index of summaries picks, and summaries stand in for the rest in the same softmax. It is off by default; without
-it the output and speed are those of QEngine.
+that an index of summaries picks, and summaries stand in for the rest in the same softmax. Replies in long
+contexts are therefore close to those of full attention, not identical. `INK_HIA=0` turns it off; the output and speed are
+then those of QEngine without HIA.
 
 - The load takes about 5 s longer: steps and prompts are timed with and without the index, and the index is used from
   the depth where it is faster (`INK_HIA_MIN`, `INK_HIA_PPMIN` set it by hand).
+- The index takes about 0.25 GB per card and 3% of the K/V memory. The context lengths on this page were measured without
+  it. With it they are 5 to 7% shorter: 114,656 in place of 122,848 tokens per conversation on one card, 537,568 in
+  place of 565,216 on two.
 - The rows of a verify step share one choice. With the drafter, the rows of a step come from a table of step times
   (`INK_POLTAB`, kept in `~/.cache/qengine`), so the same input gives the same text once its depth is in the table.
 - `INK_HIA_RAM=1` moves the older K/V to host RAM when VRAM runs out, for contexts that do not fit otherwise

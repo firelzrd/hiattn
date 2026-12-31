@@ -1291,16 +1291,17 @@ best.
 The other `INK_*` names the engine reads are kernel variants, self-tests and traces (`INK_TB*`, `INK_TCX*`, `INK_Q8*`,
 `INK_PF*`, `INK_*_CHK`, `INK_PROF`, `INK_VIRTUAL_TP` and similar); they are for engine work, not for serving.
 
-#### Indexed attention for long contexts (opt-in)
+#### Indexed attention for long contexts (on by default)
 
-`INK_HIA=1` switches the 8 global attention applications (and the drafter's global layer) to Hierarchical Indexed
-Attention once a context is long. Older keys are summarised in chunks of 128 tokens; every token ranks the chunks, scans
+The 8 global attention applications (and the drafter's global layer) switch to Hierarchical Indexed Attention (HIA)
+once a context is long. Older keys are summarised in chunks of 128 tokens; every token ranks the chunks, scans
 the keys of the best ones, reads the best groups of 8 keys exactly, and lets summaries stand in for the rest. Nothing is
-trained. **Trade-off:** the output is no longer that of full attention. Without `INK_HIA` nothing changes.
+trained. **Trade-off:** from that depth on the output is no longer exactly that of full attention.
+`INK_HIA=0` turns it off: output, speed and memory are then those of full attention.
 
 | setting | default | what it does |
 |---|---|---|
-| `INK_HIA` | off | `1`: indexed attention. The load takes about 5 s longer: steps and prompts are timed with and without the index, and it is used from the depth where it is faster |
+| `INK_HIA` | `1` | indexed attention. The load takes about 5 s longer: steps and prompts are timed with and without the index, and it is used from the depth where it is faster. The index takes about 0.25 GB per card and 3% of the K/V memory, so the largest context is a little smaller. `0`: off |
 | `INK_HIA_MIN`, `INK_HIA_PPMIN` | measured at the start | the depth in tokens from which steps / prompts use the index; with both given nothing is timed |
 | `INK_HIA_PP` | `1` | `0`: prompts always read every key |
 | `INK_HIA_PPREAD` | `2048` | groups of 8 keys read exactly by each piece of 128 prompt tokens |
@@ -1310,9 +1311,9 @@ trained. **Trade-off:** the output is no longer that of full attention. Without 
 | `INK_HIA_VRAM` | what is left | VRAM in MiB per card for those K/V |
 | `INK_HIA_POOL` | `2048` | VRAM in MiB per card for copies of the chosen K/V that are in RAM |
 | `HIATTN_POOL_BITS` | `4` | bits of those copies; `16`: exact copies, of which fewer fit (slower) |
-| `INK_POLTAB` | with `INK_HIA`: `~/.cache/qengine/poltab-<model>-<setup>.txt` | the file of step times by which the server chooses the drafted rows of a step, instead of the times it measures; with `INK_HIA` the text then is the same in each run (the keys read depend on the rows of the step). A range of depths is measured until it has 64 steps, then it is fixed and written to the file; later runs read it (a range with fewer steps is still measured, so its text can still differ). `0`: always the measured times (the default without `INK_HIA`) |
+| `INK_POLTAB` | with indexed attention: `~/.cache/qengine/poltab-<model>-<setup>.txt` | the file of step times by which the server chooses the drafted rows of a step, instead of the times it measures; with indexed attention the text then is the same in each run (the keys read depend on the rows of the step). A range of depths is measured until it has 64 steps, then it is fixed and written to the file; later runs read it (a range with fewer steps is still measured, so its text can still differ). `0`: always the measured times (the default with `INK_HIA=0`) |
 
-It needs one rank per card.
+It needs one rank per card; otherwise full attention is used and the log says so.
 
 ## Converter settings (`tools/qengine_convert.py`)
 

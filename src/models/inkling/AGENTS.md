@@ -21,8 +21,8 @@ Engine::Impl` (its member functions and fields); pieces are not standalone heade
 | `load_upload.inc`, `load_tp.inc`, `load.inc`, `memory.inc` | weight uploads + load self-tests; a rank's part of a layer; `load()`; memory fit and state allocation |
 | `prefill_impl.inc` | prefill path of `Impl` (kernels: `kernels/prefill.cuh`) |
 | `drafter.inc` | DSpark drafter host side |
-| `attention_hia.inc` | indexed attention (`INK_HIA=1`): the index of each global application, its slots, K / V pages in RAM, launches for steps, drafter and prompts |
-| `step_ops.inc`, `step_layer.inc`, `step_verify.inc`, `step.inc`, `step_rows.inc` | GEMM / launch helpers; one layer application (`layer_`); lookup, forward, graphs, verify; plain step; batched row / speculative steps (with `INK_HIA`, the row budget's table of step times, `INK_POLTAB`) |
+| `attention_hia.inc` | indexed attention (on by default, `INK_HIA=0`: off): the index of each global application, its slots, K / V pages in RAM, launches for steps, drafter and prompts |
+| `step_ops.inc`, `step_layer.inc`, `step_verify.inc`, `step.inc`, `step_rows.inc` | GEMM / launch helpers; one layer application (`layer_`); lookup, forward, graphs, verify; plain step; batched row / speculative steps (with indexed attention, the row budget's table of step times, `INK_POLTAB`) |
 | `step_api.cuh`, `capi_hooks.cuh` | `Engine` entry points; `Engine` methods of the server (pool, lazy slots, rings, spec stats; own `namespace ink` blocks) |
 | `capi.cpp`, `capi.h`, `capi_cache.cpp` | C API of `libqinkling.so` (server/qe_capi.h); handle, slot pool; prompt cache across slots / host-RAM archive |
 | `main.cpp` | `ink_run` CLI (spec / dump / bench modes) |

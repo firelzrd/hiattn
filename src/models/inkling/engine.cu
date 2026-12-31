@@ -59,7 +59,7 @@ __attribute__((visibility("hidden"))) void qe_fatal_cuda(int err, const char* fi
 }
 __attribute__((visibility("hidden"))) void qe_fatal_check() { throw std::runtime_error("inkling: VMM range check failed"); }
 
-// indexed attention (INK_HIA=1): the engine-independent part, with 3 query heads per key head
+// indexed attention (INK_HIA=0: off): the engine-independent part, with 3 query heads per key head
 #define HA_OPEN_ROOM 1024
 #include "../../common/kernels/hiattn/core.cuh"
 namespace ha3 {

@@ -67,8 +67,8 @@
     double e_rows_b[8][MROW + 1] = {}, e_dr[9] = {};
     double* e_rows = e_rows_b[0];
     // [hia-poltab] the row budget prices rows by a fixed table and stops measuring, so the rows of a step do not follow
-    // the timing of the run (with INK_HIA the keys read depend on them, and so would the text). INK_POLTAB=file, or
-    // with INK_HIA by default <cache>/poltab-<model>-<hash of the setup>.txt; INK_POLTAB=0: measured as before.
+    // the timing of the run (with indexed attention the keys read depend on them, and so would the text). INK_POLTAB=file, or
+    // with indexed attention by default <cache>/poltab-<model>-<hash of the setup>.txt; INK_POLTAB=0: measured as before.
     // Fixed are the depth buckets (and drafter slot counts) measured in POLTAB_MIN steps; the others are measured as before
     // and the table (times and step counts) written again every 64 such steps (rank 0), so the first steps at a new depth
     // still follow the timing
@@ -92,7 +92,7 @@
             key += std::string(" ") + pr.name + "/" + std::to_string(pr.multiProcessorCount);
         }
         for (char** e = environ; *e; e++)
-            if (!strncmp(*e, "INK_HIA", 7) || !strncmp(*e, "HIATTN_", 7)) key += std::string(" ") + *e;
+            if ((!strncmp(*e, "INK_HIA", 7) && strncmp(*e, "INK_HIA=", 8)) || !strncmp(*e, "HIATTN_", 7)) key += std::string(" ") + *e;
         unsigned long long hsh = 1469598103934665603ull;
         for (unsigned char c : key) hsh = (hsh ^ c) * 1099511628211ull;
         std::string m = o.model_dir;
