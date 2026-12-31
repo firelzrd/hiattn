@@ -22,6 +22,7 @@ The settings are chosen from the model, which is recognised by its architecture 
 - The last row is for models that nobody has tested. It reads more than any tested model needs, so it is slower than it could be. Compare it with full attention before you rely on it, and see [Main](#main) for the settings to change.
 - Settings are environment variables. One that you set always wins over the one chosen here, and the others stay as they are. `HIATTN_READ` also replaces the chosen `HIATTN_READ_GROUPS`, and `HIATTN_PP_READ` the chosen `HIATTN_PP_READ_GROUPS`.
 - `HIATTN=0` gives exactly the output of llama.cpp without HIA.
+- The index of HIA takes VRAM of its own: about 14% of the size of a `q8_0` cache with `HIATTN_SUBS=32`, 5% with 8, and some work space per GPU (Qwen2.5-7B with 81920 cells: 2380 MiB for the cache, 399 MiB for the index with its work space). It is part of the "context" size that llama.cpp prints and of what `--fit` counts, and it is allocated at the start. If it does not fit next to a `-c` that you chose, full attention is used for all layers and a message says so: a smaller `-c` leaves room for it.
 - Set `HIATTN_PLANES=1` to move older cells out of VRAM when it runs short (not for Qwen4). It is not on by default.
 - Add `GGML_CUDA_P2P=1` when the model is split over GPUs that can reach each other directly.
 - The right read sizes depend on the model: Qwen2.5-7B loses accuracy without its `HIATTN_READ_GROUPS`.

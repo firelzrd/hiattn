@@ -463,6 +463,66 @@ void ggml_cuda_hiattn_layer(const ggml_tensor * k, int layer, int layers, const 
     ha_writes().erase(k->data);
 }
 
+// the work space serves ha_measure, too, whose cache has this many cells
+static long long ha_work_chunks(long long cells) { return ha_space_chunks(std::max(cells, 131072LL)); }
+
+size_t ggml_cuda_hiattn_size(const char * settings, int64_t n_head_kv, int64_t cells, size_t * work) {
+    const auto lock = ggml_cuda_hiattn_lock();
+    ha_config * before = ha_now;
+    ha_config & C = *ha_config_for(settings);
+    *work = 0;
+    if (!C.active()) return 0;
+    ha_use(C);
+    ha_space S;
+    *work = ha_space_shape(S, (int) n_head_kv, ha_work_chunks(cells));
+    const size_t bytes = ha_index_bytes((int) n_head_kv, cells, ha_rest_mode() < 2);
+    if (before) ha_use(*before);
+    return bytes;
+}
+
+// All layers or none: with an index for some of them only, the others would slow every token down.
+bool ggml_cuda_hiattn_reserve(int (*device_of)(const ggml_tensor *)) {
+    const auto lock = ggml_cuda_hiattn_lock();
+    std::vector<const ggml_tensor *> todo;
+    for (const auto & it : ha_depths()) {
+        const ggml_tensor * k = it.first;
+        // no data: a context that only measures its memory
+        if (!k->data || !it.second.config || !it.second.config->active() || k->ne[0] % 128 != 0) continue;
+        const auto L = ha_layers().find(k->data);
+        if (L == ha_layers().end() || (!L->second.failed && L->second.capacity < k->ne[1])) todo.push_back(k);
+    }
+    bool ok = true;
+    for (size_t i = 0; ok && i < todo.size(); i++) {
+        const ggml_tensor * k = todo[i];
+        const int device = device_of(k), H = (int)(k->ne[0] / 128);
+        CUDA_CHECK(cudaSetDevice(device));
+        ha_use(ha_config_of(k));
+        ha_work & W = ha_works()[device];
+        ha_space S;
+        const size_t bytes = ha_space_shape(S, H, std::max(W.chunks, ha_work_chunks(k->ne[1])));
+        if (W.size < bytes) {
+            // tried first: another context may use the smaller one
+            void * p = nullptr;
+            ok = cudaMalloc(&p, bytes) == cudaSuccess;
+            cudaFree(p);
+            if (!ok) { cudaGetLastError(); break; }
+            CUDA_CHECK(cudaDeviceSynchronize());
+            ha_space_for(device, H, std::max((long long) k->ne[1], 131072LL));
+        }
+        ok = ha_layer_for(device, k, k->ne[1], H) != nullptr;
+    }
+    if (ok) return true;
+    for (const ggml_tensor * k : todo) {
+        CUDA_CHECK(cudaSetDevice(device_of(k)));
+        CUDA_CHECK(cudaDeviceSynchronize());
+        ha_layer & L = ha_layers()[k->data];
+        L.release();
+        L.failed = true;
+    }
+    fprintf(stderr, "hiattn: the index does not fit into VRAM, full attention is used. A smaller context (-c) leaves room for it\n");
+    return false;
+}
+
 int ggml_cuda_hiattn_graph_state() {
     const auto lock = ggml_cuda_hiattn_lock();
     const char * e = getenv("HIATTN");

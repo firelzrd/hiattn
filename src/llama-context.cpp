@@ -650,7 +650,10 @@ llama_context::llama_context(
         }
 
         if (memory && !model.no_alloc()) {
-            llama_hiattn_report(model, cparams, params.type_k, params.type_v);
+            // after the KV cache and the compute buffers
+            if (!cparams.flash_attn || !cparams.causal_attn || cparams.embeddings || llama_hiattn_reserve(model)) {
+                llama_hiattn_report(model, cparams, params.type_k, params.type_v);
+            }
         }
     }
 

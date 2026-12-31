@@ -371,6 +371,7 @@ private:
 
     // HIA can read this cache (llama-hiattn.h), and the keys that the backend was told of
     bool hia = false;
+    std::map<ggml_backend_buffer_type_t, size_t> hia_sizes; // VRAM for the indexes of HIA, which the backend takes itself
     std::vector<const ggml_tensor *> told_layers;
 
     // TODO: temporary until we refactor to be able to share the same cells between 2 kv caches [TAG_KV_CACHE_SHARE_CELLS]

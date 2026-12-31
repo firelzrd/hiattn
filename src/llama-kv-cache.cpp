@@ -77,6 +77,18 @@ static void tell_layer(const ggml_tensor * k, int il, int n_layer, const char * 
     }
 }
 
+// ggml_cuda_hiattn_size in ggml-cuda/hiattn.h; 0: the tensor is not on such a device
+static size_t index_size(const ggml_tensor * k, const char * settings, size_t & work) {
+    typedef size_t (*size_fn)(const char *, int64_t, int64_t, size_t *);
+    if (!k || !k->buffer) {
+        return 0;
+    }
+    auto * dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(k->buffer));
+    auto * reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    auto fn = reg ? (size_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_cache_index_size") : nullptr;
+    return fn ? fn(settings, k->ne[0]/128, k->ne[1], &work) : 0;
+}
+
 llama_kv_cache::~llama_kv_cache() {
     for (const ggml_tensor * k : told_layers) {
         tell_layer(k, -1, 0, nullptr);
@@ -322,12 +334,25 @@ llama_kv_cache::llama_kv_cache(
     }
 
     // tell the backend where each layer is in the model, HIA reads more in shallow layers, and the settings of HIA
+    std::map<ggml_backend_buffer_type_t, size_t> hia_work; // shared by the layers of a device
     for (const auto & layer : layers) {
         // the cache that a shared layer comes from has told its own
         if (!(share && other && share(layer.il) >= 0)) {
-            tell_layer(layer.k, (int) layer.il, (int) n_layer, hia ? hia_settings.c_str() : nullptr);
+            const bool reads = hia && !v_trans && llama_hiattn_reads(model, layer.il);
+            tell_layer(layer.k, (int) layer.il, (int) n_layer, reads ? hia_settings.c_str() : nullptr);
             told_layers.push_back(layer.k);
+            if (reads && !llama_hiattn_off()) {
+                size_t work = 0;
+                const size_t size = index_size(layer.k, hia_settings.c_str(), work);
+                auto * buft = ggml_backend_buffer_get_type(layer.k->buffer);
+                hia_sizes[buft] += size;
+                hia_work[buft] = std::max(hia_work[buft], work);
+            }
         }
+    }
+    for (const auto & [buft, size] : hia_work) {
+        hia_sizes[buft] += size;
+        LLAMA_LOG_INFO("%s: %10s HIA index size = %8.2f MiB\n", __func__, ggml_backend_buft_name(buft), hia_sizes[buft]/1024.0/1024.0);
     }
 
     {
@@ -779,6 +804,9 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache::memory_breakdown() 
     auto ret = ctxs_bufs.memory_breakdown();
 
     for (const auto & [buft, size] : attn_rot_bufs.memory_breakdown()) {
+        ret[buft] += size;
+    }
+    for (const auto & [buft, size] : hia_sizes) {
         ret[buft] += size;
     }
 

@@ -1571,10 +1571,9 @@ static int ha_kplanes() {
 #endif
 }
 
-// once per layer, for the longest context the cache can hold: nothing is moved or rebuilt while the context grows
+// the rows of the index, for the longest context the cache can hold: nothing is moved or rebuilt while the context grows
 // clusters: whether summaries of clusters are kept (most of the index)
-static bool ha_init(ha_layer & L, int H, long long cells, bool clusters_too) {
-    L.release();
+static void ha_shape(ha_layer & L, int H, long long cells, bool clusters_too) {
     L.H = H;
     L.capacity = (cells + HA_CHUNK - 1) / HA_CHUNK * HA_CHUNK;
     const long long clusters = clusters_too ? L.capacity / HA_CLUSTER : 0;
@@ -1589,6 +1588,22 @@ static bool ha_init(ha_layer & L, int H, long long cells, bool clusters_too) {
         width *= HA_FANOUT;
     }
     L.total = row + ha_budget();                 // the last ha_budget() rows are scratch for ha_rest
+}
+// bytes that ha_init takes for a layer
+static size_t ha_index_bytes(int H, long long cells, bool clusters_too) {
+    ha_layer L;
+    ha_shape(L, H, cells, clusters_too);
+    size_t n = (size_t) H * L.total * 512 + sizeof(ha_state);
+    if (ha_ranks_sub()) n += (size_t) H * L.cap[0] * ha_subs() * 136;
+    else for (int l = 0; l < L.nlevels; l++) n += (size_t) H * L.cap[l] * 1024;
+    for (int i = 0; ha_pool_mb() > 0 && i < 2; i++) n += (size_t) H * (L.capacity / ha_pool_item(i)) * sizeof(int);
+    return n;
+}
+
+// once per layer
+static bool ha_init(ha_layer & L, int H, long long cells, bool clusters_too) {
+    L.release();
+    ha_shape(L, H, cells, clusters_too);
     bool ok = cudaMalloc(&L.sk, (size_t) H * L.total * 256) == cudaSuccess
            && cudaMalloc(&L.sv, (size_t) H * L.total * 256) == cudaSuccess;
     if (ha_ranks_sub()) ok = ok && cudaMalloc(&L.sub, (size_t) H * L.cap[0] * ha_subs() * 136) == cudaSuccess;
@@ -1649,19 +1664,26 @@ static int ha_space_moves = 0;      // how often a work space got a new address:
 struct ha_work { void * p = nullptr; size_t size = 0; long long chunks = 0; ha_space S; };
 static std::map<int, ha_work> & ha_works() { static std::map<int, ha_work> all; return all; }
 
-static ha_space & ha_space_for(int device, int H, long long cells) {
-    ha_work & W = ha_works()[device];
-    ha_space & S = W.S;
+// its sizes for caches of up to `chunks` chunks; returns the bytes
+static size_t ha_space_shape(ha_space & S, int H, long long chunks) {
     const int per_chunk = HA_CHUNK / HA_CLUSTER;
     S.xmax = ha_budget() * (per_chunk > HA_FANOUT ? per_chunk : HA_FANOUT) + HA_FANOUT;
-    W.chunks = std::max(W.chunks, (cells / HA_CHUNK + 16) / 16 * 16);           // the rows of S.mass are read 16 bytes at a time
-    if (ha_ranks_sub()) S.xmax = (int) std::max((long long) S.xmax, W.chunks);
+    if (ha_ranks_sub()) S.xmax = (int) std::max((long long) S.xmax, chunks);
     S.kmax = ha_budget() * per_chunk;
     S.nmax = 3 * HA_CHUNK + HA_NEAR_MAX + S.kmax * HA_CLUSTER + S.xmax + HA_MAXL * S.xmax;
     const long long xs = (long long) H * S.xmax, ns = (long long) H * S.nmax, ps = (long long) H * (S.nmax / 128 + 1);
-    const size_t bytes = 4 * ((HA_MAXL + 1) * (long long) H * S.kmax + xs * HA_QMAX + xs + 2 * ns + ns * HA_QLIM + ps * HA_QLIM * 128
-                              + 2 * H * HA_QMAX * HA_PARTS + 2 * ps * HA_QLIM + H * HA_BINS + (long long) H * HA_QMAX * 128)
-                         + sizeof(ha_lay) * 64 + 1024 + 16;
+    return 4 * ((HA_MAXL + 1) * (long long) H * S.kmax + xs * HA_QMAX + xs + 2 * ns + ns * HA_QLIM + ps * HA_QLIM * 128
+                + 2 * H * HA_QMAX * HA_PARTS + 2 * ps * HA_QLIM + H * HA_BINS + (long long) H * HA_QMAX * 128)
+           + sizeof(ha_lay) * 64 + 1024 + 16;
+}
+static long long ha_space_chunks(long long cells) { return (cells / HA_CHUNK + 16) / 16 * 16; }     // the rows of S.mass are read 16 bytes at a time
+
+static ha_space & ha_space_for(int device, int H, long long cells) {
+    ha_work & W = ha_works()[device];
+    ha_space & S = W.S;
+    W.chunks = std::max(W.chunks, ha_space_chunks(cells));
+    const size_t bytes = ha_space_shape(S, H, W.chunks);
+    const long long xs = (long long) H * S.xmax, ns = (long long) H * S.nmax, ps = (long long) H * (S.nmax / 128 + 1);
     if (W.size < bytes) {
         cudaFree(W.p);
         HA_CHECK(cudaMalloc(&W.p, bytes));

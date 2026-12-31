@@ -30,6 +30,13 @@ void ggml_cuda_hiattn_written(const ggml_tensor * k, int64_t first, int64_t last
 // layer -1: the cache is about to be freed
 void ggml_cuda_hiattn_layer(const ggml_tensor * k, int layer, int layers, const char * settings);
 
+// VRAM that the index of one layer takes with these settings, and once per device the work space
+size_t ggml_cuda_hiattn_size(const char * settings, int64_t n_head_kv, int64_t cells, size_t * work);
+
+// Takes this VRAM for all caches whose engine gave settings, if they do not have it yet. The engine calls it when its other
+// buffers are there. If it does not fit, these caches are read with full attention.
+bool ggml_cuda_hiattn_reserve(int (*device_of)(const ggml_tensor *));
+
 // the host or another backend reads or writes these bytes of a cache: they get memory, and closed chunks come back into the cache
 void ggml_cuda_hiattn_access(const void * at, size_t size);
 // some keys are in bit planes in the cache itself (HIATTN_KPLANES): the two calls around this one are for any buffer then

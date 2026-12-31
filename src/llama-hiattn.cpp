@@ -70,6 +70,13 @@ static std::string layer_missing(const llama_model & model, uint32_t il) {
     return "";
 }
 
+bool llama_hiattn_reads(const llama_model & model, uint32_t il) {
+    const auto & hparams = model.hparams;
+    // every layer of Falcon-H1 has both a recurrent state and attention
+    const bool recurrent = hparams.is_recr(il) && model.arch != LLM_ARCH_FALCON_H1;
+    return hparams.has_kv(il) && !recurrent && !hparams.is_swa(il) && layer_missing(model, il).empty();
+}
+
 llama_hiattn llama_hiattn_for(const llama_model & model, ggml_type type_k, ggml_type type_v, uint32_t kv_size, uint32_t n_seq_max) {
     llama_hiattn res;
 
@@ -141,6 +148,24 @@ bool llama_hiattn_in_ram(const llama_model & model, uint32_t kv_size, uint32_t n
     }
     // several sequences do not use the row lists that gather the cells in VRAM: they would be read from RAM one by one
     return model.arch == LLM_ARCH_QWEN4EXP && !env_on("HIATTN_PLANES") && llama_memory_hybrid_idx::pool_rows_allowed(model.hparams, n_seq_max);
+}
+
+bool llama_hiattn_reserve(const llama_model & model) {
+    if (llama_hiattn_off()) {
+        return true;
+    }
+    typedef bool (*reserve_fn)();
+    for (uint32_t il = 0; il < model.hparams.n_layer_all; ++il) {
+        if (!has_backend(model, il)) {
+            continue;
+        }
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(model.dev_layer(il));
+        if (auto fn = (reserve_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_cache_index_reserve")) {
+            return fn();
+        }
+        break; // one call does it for all layers and devices
+    }
+    return true;
 }
 
 // as warnings: the programs do not show the infos of the library

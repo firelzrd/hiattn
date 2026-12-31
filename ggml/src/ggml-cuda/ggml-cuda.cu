@@ -5027,6 +5027,10 @@ static void ggml_cuda_cache_written(const ggml_tensor * k, int64_t first, int64_
     ggml_cuda_rows_written(k, first, last);
 }
 
+static bool ggml_cuda_cache_index_reserve() {
+    return ggml_cuda_hiattn_reserve([](const ggml_tensor * k) { return ((ggml_backend_cuda_buffer_context *) k->buffer->context)->device; });
+}
+
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
     if (strcmp(name, "ggml_backend_dev_paged_buffer_type") == 0) {
@@ -5037,6 +5041,12 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_cuda_cache_layer") == 0) {
         return (void *)ggml_cuda_hiattn_layer;
+    }
+    if (strcmp(name, "ggml_backend_cuda_cache_index_size") == 0) {
+        return (void *)ggml_cuda_hiattn_size;
+    }
+    if (strcmp(name, "ggml_backend_cuda_cache_index_reserve") == 0) {
+        return (void *)ggml_cuda_cache_index_reserve;
     }
     if (strcmp(name, "ggml_backend_comm_init") == 0) {
         return (void *)ggml_backend_cuda_comm_init;
