@@ -31,7 +31,7 @@ On an AMD GPU (Radeon 8060S, the integrated GPU of Strix Halo), Qwen2.5-7B-Instr
 
 ## HIA in QEngine
 
-QEngine is a fast engine for RTX 3090-class GPUs. HIA is built into it for Inkling-2-Mini (switch on with `INK_HIA=1`; see [docs/models/inkling-2-mini.md](https://github.com/firelzrd/hiattn/blob/hia-qengine/docs/models/inkling-2-mini.md) there). There it works with tensor parallelism over two GPUs, speculative decoding and several conversations at once. Measured on two RTX 3090s, one conversation, decode in tokens/s with speculative decoding (two runs each, the paper's table):
+QEngine is a fast engine for RTX 3090-class GPUs. HIA is built into it for Inkling-2-Mini (on by default; see [docs/models/inkling-2-mini.md](https://github.com/firelzrd/hiattn/blob/hia-qengine/docs/models/inkling-2-mini.md) there). There it works with tensor parallelism over two GPUs, speculative decoding and several conversations at once. Measured on two RTX 3090s, one conversation, decode in tokens/s with speculative decoding (two runs each, the paper's table):
 
 | Context | QEngine | QEngine with HIA | Prompt time |
 |---|---|---|---|

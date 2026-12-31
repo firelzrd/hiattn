@@ -13,7 +13,7 @@ HIA is a method, not one program. This repository holds an implementation for ea
 | [`hia-vllm`](https://github.com/firelzrd/hiattn/tree/hia-vllm) | [vLLM](https://github.com/vllm-project/vllm), through the recipe [Muse-Glimmer-1.5-30B-vLLM-2x-RTX3090](https://github.com/tonyd2wild/Muse-Glimmer-1.5-30B-vLLM-2x-RTX3090) | NVIDIA, tested on two RTX 3090s | Muse-Glimmer-1.5-30B | yes, four by default |
 | [`hia-gufo`](https://github.com/firelzrd/hiattn/tree/hia-gufo) | [Gufo](https://github.com/gufo-org/gufo), through its [Muse Glimmer extension](https://github.com/franzmoca/muse-glimmer-gufo-extension) | AMD, tested on a Radeon 8060S | Muse-Glimmer-1.5-30B | yes |
 
-HIA is on by default in `hia-vllm` and `hia-gufo`. In `hia-llama` and `hia-qengine` it still has to be switched on; versions that have it on by default are being tested on NVIDIA GPUs.
+HIA is on by default in all of them, from the length where it is faster than full attention. The table shows how to turn it off.
 
 **For everyday use**, two more branches add what makes a server practical, with everything on by default:
 
@@ -76,12 +76,12 @@ git clone --single-branch -b hia-llama https://github.com/firelzrd/hiattn
 
 Then build and start it as its guide says:
 
-| Engine | Branch | Switch on with | Guide |
+| Engine | Branch | Turn off with | Guide |
 |---|---|---|---|
-| llama.cpp | `hia-llama` | `HIATTN=1 HIATTN_PP=1` and the settings of the model | [README.md](https://github.com/firelzrd/hiattn/blob/hia-llama/README.md), [docs/hiattn.md](https://github.com/firelzrd/hiattn/blob/hia-llama/docs/hiattn.md) |
-| QEngine | `hia-qengine` | `INK_HIA=1` | [docs/models/inkling-2-mini.md](https://github.com/firelzrd/hiattn/blob/hia-qengine/docs/models/inkling-2-mini.md) |
-| vLLM | `hia-vllm` | on by default: `./scripts/start.sh` | [docs/HIA.md](https://github.com/firelzrd/hiattn/blob/hia-vllm/docs/HIA.md) |
-| Gufo | `hia-gufo` | on by default | [docs/HIA.md](https://github.com/firelzrd/hiattn/blob/hia-gufo/docs/HIA.md) |
+| llama.cpp | `hia-llama` | `HIATTN=0` | [README.md](https://github.com/firelzrd/hiattn/blob/hia-llama/README.md), [docs/hiattn.md](https://github.com/firelzrd/hiattn/blob/hia-llama/docs/hiattn.md) |
+| QEngine | `hia-qengine` | `INK_HIA=0` | [docs/models/inkling-2-mini.md](https://github.com/firelzrd/hiattn/blob/hia-qengine/docs/models/inkling-2-mini.md) |
+| vLLM | `hia-vllm` | `HIA=0` | [docs/HIA.md](https://github.com/firelzrd/hiattn/blob/hia-vllm/docs/HIA.md) |
+| Gufo | `hia-gufo` | `MUSE_GLIMMER_HIA=0 MUSE_GLIMMER_HIA_PROMPT=0` | [docs/HIA.md](https://github.com/firelzrd/hiattn/blob/hia-gufo/docs/HIA.md) |
 
 The llama.cpp version was on this branch, `hia`, until December 2026. If you have a clone of it: `git fetch origin && git switch hia-llama`.
 
