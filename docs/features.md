@@ -16,10 +16,10 @@ The `-plus` branches have the same HIA as the branch they are built on, unless a
 | Several conversations with HIA at once | no (1) | no (1) | yes | yes | yes |
 | **When VRAM runs short** | | | | | |
 | Older cells move to RAM | yes | no | yes | yes | - (2) |
-| Cells split into upper and lower 4 bits, moved step by step | yes; by itself in `hia-llama-plus` (11) | no | no (3) | no (4) | no |
+| Cells split into upper and lower 4 bits, moved step by step | yes; by itself in `hia-llama-plus` (11) | no | no (3) | `hia-vllm-plus` (4) | no |
 | **When RAM runs short too** | | | | | |
-| Lower 4 bits dropped | yes | no | no | no (5) | no |
-| Only summaries kept (pruning) | yes | no | no | no (5) | `hia-gufo-plus` (12) |
+| Lower 4 bits dropped | yes | no | no | `hia-vllm-plus` (5) | no |
+| Only summaries kept (pruning) | yes | no | no | `hia-vllm-plus` (5) | `hia-gufo-plus` (12) |
 | Moved to an SSD | no | no | no | no | no |
 | **Sideload** | | | | | |
 | A kept KV cache is loaded from disk, not read again | part (6) | part (6) | part (7) | `hia-vllm-plus` (8) | part (9) |
@@ -27,7 +27,7 @@ The `-plus` branches have the same HIA as the branch they are built on, unless a
 | Models | Qwen2.5-7B and 14B, Nanbeige4.3-3B, Inkling-2-Mini, Qwen4 (10) | Qwen2.5-7B | Inkling-2-Mini | Muse-Glimmer-1.5-30B, INT4 and Q8, and Q6_K in `hia-vllm-plus` | Muse-Glimmer-1.5-30B, INT4 |
 | Trees of drafts | no | no | no | `hia-vllm-plus` | `hia-gufo-plus` |
 | Experts of MoE models in RAM and VRAM, swapped if neither holds all | `hia-llama-plus` | no | no | no | no |
-| Copies over the links of all GPUs (bunsui) | `hia-llama-plus` | - | no | no | - |
+| Copies over the links of all GPUs (bunsui) | `hia-llama-plus` | - | no | `hia-vllm-plus` | - |
 
 1. A cache with several sequences uses full attention.
 2. Tested on a GPU that shares its memory with the CPU, so there is no other memory to move cells to.

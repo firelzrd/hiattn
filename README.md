@@ -20,7 +20,7 @@ HIA is on by default in all of them, from the length where it is faster than ful
 | Branch | Built on | Adds |
 |---|---|---|
 | [`hia-llama-plus`](https://github.com/firelzrd/hiattn/tree/hia-llama-plus) | `hia-llama` | models larger than VRAM: the experts of MoE models stay in RAM and those in use in VRAM ([MoE Jukebox](https://github.com/firelzrd/moe-jukebox)), or are swapped between the two if they do not fit in RAM either; older KV cells move out of VRAM when it runs short; copies over the links of all GPUs ([bunsui](https://github.com/firelzrd/bunsui)) |
-| [`hia-vllm-plus`](https://github.com/firelzrd/hiattn/tree/hia-vllm-plus) | `hia-vllm` | 8-bit weights, KV cache in RAM and trees of drafts as the default settings; the trees make generation 17 to 33% faster. Also 6-bit weights, with images, and a KV cache saved to files by name |
+| [`hia-vllm-plus`](https://github.com/firelzrd/hiattn/tree/hia-vllm-plus) | `hia-vllm` | 8-bit weights, KV cache in RAM and trees of drafts as the default settings; the trees make generation 17 to 33% faster. Also 6-bit weights, with images, and a KV cache saved to files by name. When VRAM and RAM are full, conversations lose precision step by step instead of being lost. Another reply or a changed earlier message does not read the whole text again. Copies over the links of both GPUs (bunsui) |
 | [`hia-gufo-plus`](https://github.com/firelzrd/hiattn/tree/hia-gufo-plus) | `hia-gufo` | trees of drafts, which make one request 16 to 32% faster and are worth less with several at once. On integrated GPUs the KV cache takes memory as texts grow, and keeps summaries of the least read parts when no more is free |
 
 No edition has all of the design yet. [What each edition has](docs/features.md) compares them part by part.
