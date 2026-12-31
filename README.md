@@ -24,9 +24,9 @@ llama.cpp recipe for the same model and box: [Muse-Glimmer-1.5-30B-2x-RTX3090](h
 
 ## HIA for long contexts (this branch)
 
-This branch adds [HIA](https://github.com/firelzrd/hiattn), a training-free sparse attention: `HIA=1 ./scripts/start.sh`.
-At 1,039k tokens a generation step takes 27.1 ms instead of 67.8, and the prompt is read 2.8 times as fast. Without
-`HIA=1` the server is the one described below. See [docs/HIA.md](docs/HIA.md).
+This branch adds [HIA](https://github.com/firelzrd/hiattn), a training-free sparse attention. It is on by default in the `fast` tier.
+At 1,039k tokens a generation step takes 27.1 ms instead of 67.8, and the prompt is read 2.8 times as fast. With
+`HIA=0 ./scripts/start.sh` the server is the one described below, where all measurements are without HIA. See [docs/HIA.md](docs/HIA.md).
 
 ## Pick your tier
 
@@ -481,7 +481,7 @@ Image (pinned by digest, public on Docker Hub): `vllm/vllm-openai@sha256:63a160d
 the model file and the three patched vLLM files are mounted into it; the paths in `scripts/start.sh` assume this
 image's Python 3.14 layout, and the patched files only fit this image's vLLM build.
 
-What `start.sh` runs, with the defaults (`TIER=fast`):
+What `start.sh` runs with `HIA=0`, the other defaults (`TIER=fast`):
 
 ```bash
 P=/usr/local/lib/python3.14/dist-packages

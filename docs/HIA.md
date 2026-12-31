@@ -7,16 +7,17 @@ paper and the versions for other engines: [github.com/firelzrd/hiattn](https://g
 ## Use
 
 ```sh
-HIA=1 ./scripts/start.sh                                                # contexts up to 262,144 tokens
-HIA=1 HIA_SLOTS=1 MAXLEN=1048576 MAX_SEQS=4 UTIL=0.80 ./scripts/start.sh   # up to 1,048,576
+./scripts/start.sh                                                      # contexts up to 262,144 tokens
+HIA_SLOTS=1 MAXLEN=1048576 MAX_SEQS=4 UTIL=0.80 ./scripts/start.sh         # up to 1,048,576
+HIA=0 ./scripts/start.sh                                                # without HIA
 ```
 
-It needs the `fast` tier (int8 KV cache, `TRITON_ATTN`), the pinned vLLM image and two GPUs as in the README. The first
+HIA is on by default. It needs the `fast` tier (int8 KV cache, `TRITON_ATTN`), the pinned vLLM image and two GPUs as in the README. The first
 start builds the kernels with the `nvcc` of the image (`scripts/build_hia.sh`), for RTX 30 and newer.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `HIA` | `0` | `1`: on. `full`: only the rewritten attention kernels, reading everything; HIA is compared with this |
+| `HIA` | `1`, `0` in the other tiers | `1`: on. `0`: off. `full`: only the rewritten attention kernels, reading everything; HIA is compared with this |
 | `HIA_SLOTS` | `4` | requests that can use HIA while generating at the same time; further ones use full attention |
 | `VLLM_HIA_TG` | `auto,768,4096,8` | generation: tokens from which it is used (`auto`: measured at the start, below), chunks opened, clusters read, steps between two choices |
 | `VLLM_HIA_PP_MIN` | `auto` | tokens from which prompts use it (`auto`: measured at the start, below); `0`: never |
@@ -43,7 +44,7 @@ checkpoint and writes a new directory, which must not exist yet and must be on t
 ```sh
 export MODELS=$HOME/models/muse-glimmer-1.5
 python3 convert_q8.py muse-glimmer-1.5-30b-Q8_0.gguf $MODELS/VLLM-glimmerq4 $MODELS/VLLM-glimmerq8
-MODEL_DIR=$MODELS/VLLM-glimmerq8 IMAGES=0 HIA=1 HIA_SLOTS=1 HIA_RAM=3 MAXLEN=1048576 MAX_SEQS=4 ./scripts/start.sh
+MODEL_DIR=$MODELS/VLLM-glimmerq8 IMAGES=0 HIA_SLOTS=1 HIA_RAM=3 MAXLEN=1048576 MAX_SEQS=4 ./scripts/start.sh
 ```
 
 The weights take about 5 GiB more per GPU than INT4, so that long contexts need `IMAGES=0` or `HIA_RAM` (below).
@@ -193,7 +194,7 @@ running server through files:
 
 ```sh
 mkdir -p ctl; echo "0 1 1 1" > ctl/tokens; echo "57344 640 2048" > ctl/prompts
-HIA=1 HIA_CTL=ctl ./scripts/start.sh
+HIA_CTL=ctl ./scripts/start.sh
 python3 bench/hia/many.py 8021 book.txt ctl/tokens 109000 "0,1,1,1;61440,768,4096,8" 4 apart
 python3 bench/hia/stress.py 8021 book.txt ctl/tokens "61440,768,4096,8" 66000 8 5
 ```

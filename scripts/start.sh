@@ -43,9 +43,9 @@
 #   RESTART [no]      docker restart policy (unless-stopped to survive reboots)
 #   TIMEOUT [900]     seconds to wait for /health
 #   DRYRUN [0]        1 = print the resolved docker command and exit (no docker, no GPU checks)
-#   HIA [0]           1 = HIA for long contexts (docs/HIA.md); full = its rewritten attention kernels, but
+#   HIA [1]           1 = HIA for long contexts (docs/HIA.md); full = its rewritten attention kernels, but
 #                     reading everything (the baseline HIA is compared with); 0 = as without HIA.
-#                     Needs KV=int8_per_token_head and ATTN_BACKEND=TRITON_ATTN (the fast tier)
+#                     Needs KV=int8_per_token_head and ATTN_BACKEND=TRITON_ATTN (the fast tier); 0 by default without them
 #   HIA_SLOTS [4]     requests that can use HIA while generating at the same time
 #   HIA_RAM [0]       GiB of RAM per GPU for the KV cache of the layers with global attention, used when the VRAM
 #                     is full. The text that fits grows; without HIA, reading it would be very slow
@@ -81,17 +81,17 @@ case "$TIER" in
   *) echo "ERROR: TIER=$TIER (use fast, max-context, prefill or original)"; exit 1 ;;
 esac
 
-HIA="${HIA:-0}"
-case "$HIA" in 0|1|full) ;; *) echo "ERROR: HIA=$HIA (use 0, 1 or full)"; exit 1 ;; esac
-# HIA takes memory that vLLM does not plan for
-if [ "$HIA" = "1" ]; then T_UTIL=0.90; fi
-
 ACT="${ACT:-a8}"
 A8_MIN_M="${A8_MIN_M:-128}"
 GLOBAL_AMAX="${GLOBAL_AMAX:-1}"
 SPEC_K="${SPEC_K:-15}"
 KV="${KV:-$T_KV}"
 ATTN_BACKEND="${ATTN_BACKEND-$T_ATTN}"   # set but empty = vLLM picks
+# On where it works, unless set
+if [ "$KV" = "int8_per_token_head" ] && [ "$ATTN_BACKEND" = "TRITON_ATTN" ]; then HIA="${HIA:-1}"; else HIA="${HIA:-0}"; fi
+case "$HIA" in 0|1|full) ;; *) echo "ERROR: HIA=$HIA (use 0, 1 or full)"; exit 1 ;; esac
+# HIA takes memory that vLLM does not plan for
+if [ "$HIA" = "1" ]; then T_UTIL=0.90; fi
 UTIL="${UTIL:-$T_UTIL}"
 CG_SIZES="${CG_SIZES-$T_CG}"             # set but empty = vLLM's default sizes
 PATCHES="${PATCHES:-$T_PATCHES}"
