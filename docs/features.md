@@ -16,25 +16,29 @@ The `-plus` branches have the same HIA as the branch they are built on, unless a
 | Several conversations with HIA at once | no (1) | no (1) | yes | yes | yes |
 | **When VRAM runs short** | | | | | |
 | Older cells move to RAM | yes | no | yes | yes | - (2) |
-| Cells split into upper and lower 4 bits, moved step by step | yes | no | no (3) | no (4) | no |
+| Cells split into upper and lower 4 bits, moved step by step | yes; by itself in `hia-llama-plus` (11) | no | no (3) | no (4) | no |
 | **When RAM runs short too** | | | | | |
 | Lower 4 bits dropped | yes | no | no | no (5) | no |
-| Only summaries kept (pruning) | yes | no | no | no (5) | no |
+| Only summaries kept (pruning) | yes | no | no | no (5) | `hia-gufo-plus` (12) |
 | Moved to an SSD | no | no | no | no | no |
 | **Sideload** | | | | | |
 | A kept KV cache is loaded from disk, not read again | part (6) | part (6) | part (7) | `hia-vllm-plus` (8) | part (9) |
 | **Tested with** | | | | | |
 | Models | Qwen2.5-7B and 14B, Nanbeige4.3-3B, Inkling-2-Mini, Qwen4 (10) | Qwen2.5-7B | Inkling-2-Mini | Muse-Glimmer-1.5-30B, INT4 and Q8, and Q6_K in `hia-vllm-plus` | Muse-Glimmer-1.5-30B, INT4 |
 | Trees of drafts | no | no | no | `hia-vllm-plus` | `hia-gufo-plus` |
+| Experts of MoE models in RAM and VRAM, swapped if neither holds all | `hia-llama-plus` | no | no | no | no |
+| Copies over the links of all GPUs (bunsui) | `hia-llama-plus` | - | no | no | - |
 
 1. A cache with several sequences uses full attention.
 2. Tested on a GPU that shares its memory with the CPU, so there is no other memory to move cells to.
 3. The originals in RAM keep their bits. The copies of chosen cells in VRAM have 4 bits, or 16 with `HIATTN_POOL_BITS=16`.
-4. Whole blocks move as they are, with 8 bits, so nothing is lost.
-5. Blocks used longest ago are dropped, and their text is read again when it is needed.
+4. In `hia-vllm` whole blocks move as they are, with 8 bits, so nothing is lost.
+5. In `hia-vllm` blocks used longest ago are dropped, and their text is read again when it is needed.
 6. `llama-server` saves and restores a slot with `--slot-save-path`. The index is built again after the restore.
 7. QEngine has a prompt cache on disk, `--disk-cache`. It was not checked together with HIA.
 8. A request saves the KV cache of its prompt under a name (`kv_save`), and a later one loads it (`kv_load`), also after a restart. Nothing is saved without a name.
    192,000 tokens load in 1.9 s; reading them takes over 80 s (measured). `hia-vllm` works with vLLM's `OffloadingConnector` (tier `fs`), without a setting in `start.sh`.
 9. Gufo keeps prompts on disk with `--cache-disk`. The guide of HIA does not describe it.
 10. Qwen4 has sparse attention of its own and uses only the part that moves cells to RAM.
+11. In `hia-llama` with `HIATTN_PLANES=1`. `hia-llama-plus` does it when the KV cache may not fit in VRAM.
+12. Only on integrated GPUs, or with `MUSE_GLIMMER_KV_BUDGET`.
