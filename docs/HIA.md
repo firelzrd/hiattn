@@ -18,8 +18,8 @@ start builds the kernels with the `nvcc` of the image (`scripts/build_hia.sh`), 
 |---|---|---|
 | `HIA` | `0` | `1`: on. `full`: only the rewritten attention kernels, reading everything; HIA is compared with this |
 | `HIA_SLOTS` | `4` | requests that can use HIA while generating at the same time; further ones use full attention |
-| `VLLM_HIA_TG` | `61440,768,4096,8` | generation: tokens from which it is used, chunks opened, clusters read, steps between two choices |
-| `VLLM_HIA_PP_MIN` | `57344` | tokens from which prompts use it; `0`: never |
+| `VLLM_HIA_TG` | `auto,768,4096,8` | generation: tokens from which it is used (`auto`: measured at the start, below), chunks opened, clusters read, steps between two choices |
+| `VLLM_HIA_PP_MIN` | `auto` | tokens from which prompts use it (`auto`: measured at the start, below); `0`: never |
 | `VLLM_HIA_PP_READ` | `640,2048` | prompts: chunks opened, clusters read, for every piece of 128 tokens |
 | `HIA_RAM` | `0` | GiB of RAM per GPU for the KV cache of the 13 layers, used when the VRAM is full (below); only with `HIA=1` |
 | `HIA_RAM_KEEP` | `320` | blocks of VRAM that these layers leave to the others |
@@ -28,6 +28,10 @@ start builds the kernels with the `nvcc` of the image (`scripts/build_hia.sh`), 
 | `VLLM_HIA_PP_TURNS` | `8` | with `HIA_RAM`: steps for the other requests after every 8,192 tokens of a prompt; `0`: as in vLLM (to change it, set it in the container) |
 | `IMAGES` | `4` | images per request; `0` does not load the vision tower and leaves 2 GiB more for the KV cache |
 | `UTIL` | `0.90` with `HIA=1` | HIA takes memory that vLLM does not plan for: leave room |
+
+`auto` times one layer with full attention and with HIA at two lengths and uses HIA from where it is faster. The result is kept for the next
+start (`cache/dotcache/hia-calibration.json`). On two RTX 3090s with Q8 weights it chose 56,320 for generation and 45,056 for prompts, in
+12 s. By hand we had chosen 61,440 and 57,344; the results below were measured with those.
 
 ### Q8 weights
 
@@ -177,7 +181,7 @@ about codes that are not, answered at once without reasoning (`logp`: of the rig
 - Requests beyond `HIA_SLOTS` generate with full attention. Long requests get the slots before short ones, whatever came first. While a long prompt is read, the other requests get a few tokens per
   step of up to `MAX_BATCHED` prompt tokens: with Q8 they paused for up to 5.6 s.
 - The output is an approximation, and depends on when a choice was made: the same request can give another text.
-- The settings were chosen on this model and two RTX 3090s. HIA starts at fixed lengths, which are not measured at the start.
+- The settings were chosen on this model and two RTX 3090s. Only the lengths from which HIA is used are measured at the start.
 - Questions answered without reasoning about details of a very long prompt suffer most; `VLLM_HIA_PP_MIN=0` reads prompts exactly.
 
 ## Tests

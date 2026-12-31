@@ -171,8 +171,10 @@ if [ "$HIA" != "0" ]; then
   )
   if [ "$HIA" != "1" ] && [ "${HIA_RAM:-0}" != "0" ]; then echo "HIA_RAM needs HIA=1" >&2; exit 1; fi
   if [ "$HIA" = "1" ]; then
-    HIA_ARGS+=(-e VLLM_HIA_PP_MIN="${VLLM_HIA_PP_MIN:-57344}" -e VLLM_HIA_PP_READ="${VLLM_HIA_PP_READ:-640,2048}"
-               -e VLLM_HIA_TG="${VLLM_HIA_TG:-61440,768,4096,8}" -e VLLM_HIA_TG_SLOTS="${HIA_SLOTS:-4}")
+    HIA_ARGS+=(-e VLLM_HIA_PP_MIN="${VLLM_HIA_PP_MIN:-auto}" -e VLLM_HIA_PP_READ="${VLLM_HIA_PP_READ:-640,2048}"
+               -e VLLM_HIA_TG="${VLLM_HIA_TG:-auto,768,4096,8}" -e VLLM_HIA_TG_SLOTS="${HIA_SLOTS:-4}"
+               -v "$D/overlay/hia/calibrate.py":/hia/calibrate.py:ro --entrypoint python3)
+    START=(/hia/calibrate.py)      # measures what is "auto", then runs vllm serve
     if [ "${HIA_RAM:-0}" != "0" ]; then
       HIA_ARGS+=(-e VLLM_HIA_RAM="$HIA_RAM" -e VLLM_HIA_RAM_KEEP="${HIA_RAM_KEEP:-320}" -e VLLM_HIA_RAM_POOL="${HIA_RAM_POOL:-}")
     fi
@@ -202,7 +204,7 @@ RUN=(
   -v "$D/cache/dotcache":/root/.cache
   -v "$D/cache/triton":/root/.triton
   --log-opt max-size=50m --log-opt max-file=3
-  "$IMAGE" "${ARGS[@]}"
+  "$IMAGE" ${START[@]+"${START[@]}"} "${ARGS[@]}"
 )
 
 SUMMARY="TIER=$TIER ACT=$ACT SPEC_K=$SPEC_K KV=$KV ATTN=${ATTN_BACKEND:-auto} UTIL=$UTIL CG=${CG_SIZES:-default} PATCHES=$PATCHES MAXLEN=$MAXLEN EAGER=$EAGER HIA=$HIA"
