@@ -13,7 +13,7 @@ HIA is a method, not one program. This repository holds an implementation for ea
 | [`hia-vllm`](https://github.com/firelzrd/hiattn/tree/hia-vllm) | [vLLM](https://github.com/vllm-project/vllm), through the recipe [Muse-Glimmer-1.5-30B-vLLM-2x-RTX3090](https://github.com/tonyd2wild/Muse-Glimmer-1.5-30B-vLLM-2x-RTX3090) | NVIDIA, tested on two RTX 3090s | Muse-Glimmer-1.5-30B | yes, four by default |
 | [`hia-gufo`](https://github.com/firelzrd/hiattn/tree/hia-gufo) | [Gufo](https://github.com/gufo-org/gufo), through its [Muse Glimmer extension](https://github.com/franzmoca/muse-glimmer-gufo-extension) | AMD, tested on a Radeon 8060S | Muse-Glimmer-1.5-30B | yes |
 
-HIA is off by default in these four.
+HIA is on by default in `hia-vllm` and `hia-gufo`. In `hia-llama` and `hia-qengine` it still has to be switched on; versions that have it on by default are being tested on NVIDIA GPUs.
 
 **For everyday use**, two more branches add what makes a server practical, with everything on by default:
 
@@ -63,7 +63,7 @@ HIA is an approximation, so replies can differ from those with full attention. I
 | Muse-Glimmer-1.5-30B, Gufo | 241k | 60/60 | 60/60 |
 
 - HIA does not extend what a model can do: at about 1M tokens Qwen2.5-7B finds no code in llama.cpp, with or without HIA (0/40).
-- Short contexts are left to full attention. llama.cpp and QEngine measure at startup from which length HIA is faster. vLLM and Gufo use fixed lengths, so near them HIA can be slightly slower.
+- Short contexts are left to full attention. All four engines measure at startup from which length HIA is faster.
 - Broad benchmarks such as RULER have not been run.
 
 ## Quick start
@@ -80,8 +80,8 @@ Then build and start it as its guide says:
 |---|---|---|---|
 | llama.cpp | `hia-llama` | `HIATTN=1 HIATTN_PP=1` and the settings of the model | [README.md](https://github.com/firelzrd/hiattn/blob/hia-llama/README.md), [docs/hiattn.md](https://github.com/firelzrd/hiattn/blob/hia-llama/docs/hiattn.md) |
 | QEngine | `hia-qengine` | `INK_HIA=1` | [docs/models/inkling-2-mini.md](https://github.com/firelzrd/hiattn/blob/hia-qengine/docs/models/inkling-2-mini.md) |
-| vLLM | `hia-vllm` | `HIA=1 ./scripts/start.sh` | [docs/HIA.md](https://github.com/firelzrd/hiattn/blob/hia-vllm/docs/HIA.md) |
-| Gufo | `hia-gufo` | `MUSE_GLIMMER_HIA`, `MUSE_GLIMMER_HIA_PROMPT` | [docs/HIA.md](https://github.com/firelzrd/hiattn/blob/hia-gufo/docs/HIA.md) |
+| vLLM | `hia-vllm` | on by default: `./scripts/start.sh` | [docs/HIA.md](https://github.com/firelzrd/hiattn/blob/hia-vllm/docs/HIA.md) |
+| Gufo | `hia-gufo` | on by default | [docs/HIA.md](https://github.com/firelzrd/hiattn/blob/hia-gufo/docs/HIA.md) |
 
 The llama.cpp version was on this branch, `hia`, until December 2026. If you have a clone of it: `git fetch origin && git switch hia-llama`.
 

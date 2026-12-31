@@ -11,7 +11,8 @@ The `-plus` branches have the same HIA as the branch they are built on, unless a
 | Short contexts use full attention | yes | yes | yes | yes | yes |
 | Generation reads chosen cells exactly, summaries stand in for the rest | yes | yes | yes | yes | yes |
 | The same for prompts | yes | yes | yes | yes | yes |
-| Start length measured at startup | yes | yes | yes | yes | `hia-gufo-plus` (1) |
+| Start length measured at startup | yes | yes | yes | yes | yes |
+| On by default | no (1) | no (1) | no (1) | yes | yes |
 | Several conversations with HIA at once | no (2) | no (2) | yes | yes | yes |
 | **When VRAM runs short** | | | | | |
 | Older cells move to RAM | yes | no | yes | yes | - (3) |
@@ -26,7 +27,7 @@ The `-plus` branches have the same HIA as the branch they are built on, unless a
 | Models | Qwen2.5-7B and 14B, Nanbeige4.3-3B, Inkling-2-Mini, Qwen4 (11) | Qwen2.5-7B | Inkling-2-Mini | Muse-Glimmer-1.5-30B, INT4 and Q8, and Q6_K in `hia-vllm-plus` | Muse-Glimmer-1.5-30B, INT4 |
 | Trees of drafts | no | no | no | `hia-vllm-plus` | `hia-gufo-plus` |
 
-1. `hia-gufo` has fixed lengths, measured on the machine of the author. They can be changed with settings.
+1. Versions that have it on by default are being tested on NVIDIA GPUs.
 2. A cache with several sequences uses full attention.
 3. Tested on a GPU that shares its memory with the CPU, so there is no other memory to move cells to.
 4. The originals in RAM keep their bits. The copies of chosen cells in VRAM have 4 bits, or 16 with `HIATTN_POOL_BITS=16`.
