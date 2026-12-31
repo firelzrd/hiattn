@@ -1,6 +1,7 @@
 // HIATTN_OFFLOAD=1: the long KV caches live in host memory, with their newest HIATTN_HOT cells (default 4096) in VRAM.
 #include "hiattn-pages.h"
 #include "common.cuh"
+#include "hiattn/limits.h"
 
 #if !defined(GGML_CUDA_NO_VMM) && !defined(GGML_USE_HIP)
 #include <cuda.h>
@@ -94,6 +95,9 @@ struct ha_pages {
     }
 
     bool init(size_t size) {
+        // the pages are pinned: taking more RAM than there is would end the program, not this call
+        const double free = ha_ladder::limits::ram_free();
+        if (free > 0 && (double) size + ha_ladder::limits::from_env().keep_free > free) return false;
         const CUmemAllocationProp ph = prop(false), pv = prop(true);
         size_t gh = 0, gv = 0;
         if (cuMemGetAllocationGranularity(&gh, &ph, CU_MEM_ALLOC_GRANULARITY_MINIMUM) != CUDA_SUCCESS) return false;

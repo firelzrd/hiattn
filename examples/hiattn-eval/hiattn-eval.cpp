@@ -28,7 +28,7 @@ int main(int argc, char ** argv) {
 
     // CUDA graphs are recorded again when HIATTN changes; HIATTN_EVAL_NOGRAPH=1 turns them off
     if (getenv("HIATTN_EVAL_NOGRAPH")) setenv("GGML_CUDA_DISABLE_GRAPHS", "1", 1);
-    unsetenv("HIATTN");
+    setenv("HIATTN", "0", 1);
     ggml_backend_load_all();
     llama_model_params mp = llama_model_default_params();
     mp.n_gpu_layers = 99;
@@ -55,7 +55,7 @@ int main(int argc, char ** argv) {
     // (HIATTN_EVAL_RESERVE_FULL=1: with that room, to check that the result does not depend on it)
     if (only == 1 && !getenv("HIATTN_EVAL_RESERVE_FULL")) setenv("HIATTN", "1", 1);
     llama_context * ctx = llama_init_from_model(model, cp);
-    unsetenv("HIATTN");
+    setenv("HIATTN", "0", 1);
     if (!ctx) return 1;
     const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
 
@@ -105,7 +105,7 @@ int main(int argc, char ** argv) {
             }
             llama_memory_seq_add(mem, 0, 1024 + cut, -1, -cut);
         }
-        unsetenv("HIATTN");
+        setenv("HIATTN", "0", 1);
         const int count = std::min(length, n - 1 - start);
         std::vector<double> nll[2];
         std::vector<int> hit[2];
@@ -132,7 +132,7 @@ int main(int argc, char ** argv) {
                 nll[indexed].push_back(std::log(sum) + top - logits[target]);
                 hit[indexed].push_back(best == target ? 1 : 0);
             }
-            unsetenv("HIATTN");
+            setenv("HIATTN", "0", 1);
             if (count > 16) fprintf(stderr, "eval: %s at %d: %.1f t/s\n", indexed ? "indexed" : "full", start, (count - 16) / spent);
             if (only >= 0) continue;   // go on from the end of the window
             // forget the window: the next pass, and the text after it, start from full attention again

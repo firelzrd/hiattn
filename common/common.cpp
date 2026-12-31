@@ -1236,6 +1236,24 @@ common_gguf_info common_get_gguf_info(const std::string & fname) {
 
     info.is_enc_dec = gguf_find_key(gguf_ctx.get(), (arch + ".decoder_start_token_id").c_str()) >= 0;
 
+    // the shape that llama_hiattn_for in src/llama-hiattn.cpp asks for, heads that differ by layer are not looked at
+    const auto get_u32 = [&](const char * key) -> uint32_t {
+        const int64_t id = gguf_find_key(gguf_ctx.get(), (arch + key).c_str());
+        return id >= 0 && gguf_get_kv_type(gguf_ctx.get(), id) == GGUF_TYPE_UINT32 ? gguf_get_val_u32(gguf_ctx.get(), id) : 0;
+    };
+    const uint32_t n_head     = get_u32(".attention.head_count");
+    const uint32_t n_head_kv  = get_u32(".attention.head_count_kv");
+    const uint32_t key_length = get_u32(".attention.key_length");
+    if (n_head > 0 && n_head_kv > 0) {
+        const uint32_t n_embd_head = key_length > 0 ? key_length : get_u32(".embedding_length")/n_head;
+        if (n_embd_head == 128 && n_head % n_head_kv == 0 && n_head/n_head_kv >= 3 && n_head/n_head_kv <= 8) {
+            info.hiattn_min = 4096;
+        }
+    }
+    if (arch == "qwen4exp") {
+        info.hiattn_min = 32769; // only its cache is moved to RAM
+    }
+
     return info;
 }
 

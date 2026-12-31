@@ -1049,8 +1049,7 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     }
     const ggml_tensor * K = dst->src[1];
     const ggml_tensor * V = dst->src[2];
-    const bool left_over = dst->src[0]->ne[1] == 1 ? ggml_cuda_hiattn_applies_any(K->ne[1]) : ggml_cuda_hiattn_prompt_applies(K->ne[1]);
-    if ((K->type != GGML_TYPE_F16 || V->type != GGML_TYPE_F16) && left_over &&
+    if ((K->type != GGML_TYPE_F16 || V->type != GGML_TYPE_F16) && ggml_cuda_hiattn_left_over(dst) &&
             ggml_cuda_get_best_fattn_kernel(ctx.device, dst) != BEST_FATTN_KERNEL_VEC) {
         // an op left over from indexed attention: dst has no room for the f16 copies
         GGML_ASSERT(ggml_is_contiguously_allocated(K) && ggml_is_contiguously_allocated(V));

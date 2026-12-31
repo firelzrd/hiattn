@@ -287,7 +287,7 @@ void ggml_cuda_rows_prepare(ggml_backend_cuda_context & ctx, const ggml_cgraph *
             CUDA_CHECK(cudaMalloc(&P.state, sizeof(hr_state)));
             CUDA_CHECK(cudaMemset(P.state, 0, sizeof(hr_state)));
             P.row_bytes = (int) K->nb[1];
-            const size_t item = (size_t) 2 * HR_ITEM * P.row_bytes, bytes = (size_t) std::max(0, hr_env("HIATTN_POOL", 0)) * 1048576;
+            const size_t item = (size_t) 2 * HR_ITEM * P.row_bytes, bytes = (size_t) std::max(0, hr_env("HIATTN_POOL", 1024)) * 1048576;
             const int slots = (int)(bytes / (item + sizeof(unsigned) + sizeof(int *)));
             if (slots > HR_TRY) {
                 if (cudaMalloc(&P.data, slots * item) == cudaSuccess) {

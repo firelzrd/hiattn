@@ -1,5 +1,6 @@
 #include "llama-kv-cache.h"
 
+#include "llama-hiattn.h"
 #include "llama-impl.h"
 #include "llama-io.h"
 #include "llama-memory-hybrid-idx.h"
@@ -62,6 +63,25 @@ static void ggml_gen_hadamard(ggml_tensor * tensor) {
 //
 // llama_kv_cache
 //
+
+// ggml_cuda_hiattn_layer in ggml-cuda/hiattn.h, if the tensor is on such a device; il -1: the tensor is about to be freed
+static void tell_layer(const ggml_tensor * k, int il, int n_layer, const char * settings) {
+    typedef void (*layer_fn)(const ggml_tensor *, int, int, const char *);
+    if (!k || !k->buffer) {
+        return;
+    }
+    auto * dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(k->buffer));
+    auto * reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    if (auto fn = reg ? (layer_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_cache_layer") : nullptr) {
+        fn(k, il, n_layer, settings);
+    }
+}
+
+llama_kv_cache::~llama_kv_cache() {
+    for (const ggml_tensor * k : told_layers) {
+        tell_layer(k, -1, 0, nullptr);
+    }
+}
 
 llama_kv_cache::llama_kv_cache(
         const llama_model & model,
@@ -164,6 +184,11 @@ llama_kv_cache::llama_kv_cache(
 
     const bool is_mla = hparams.is_mla();
 
+    // HIA (docs/hiattn.md): its settings for this model, and whether the cache is kept in RAM
+    const std::string hia_settings = llama_hiattn_for(model, type_k, type_v, kv_size, n_seq_max).settings;
+    const bool in_ram = llama_hiattn_in_ram(model, kv_size, n_seq_max);
+    hia = !hia_settings.empty();
+
     for (uint32_t il = 0; il < n_layer; il++) {
         if (!hparams.has_kv(il)) {
             LLAMA_LOG_DEBUG("%s: layer %3d: does not have KV cache\n", __func__, il);
@@ -222,9 +247,9 @@ llama_kv_cache::llama_kv_cache(
             // long caches in host memory, with their newest cells in VRAM
             // the keys of a sparse attention indexer only if the pooled ones, which every token reads, are also somewhere else
             // HIATTN_PLANES: caches whose older cells are moved out of them when VRAM runs short
-            const auto on = [](const char * name) { return getenv(name) && atoi(getenv(name)) != 0; };
-            if (kv_size > 32768 && (on("HIATTN_OFFLOAD") ? !is_mla || llama_memory_hybrid_idx::pool_rows_allowed(hparams, n_seq_max)
-                                                         : on("HIATTN_PLANES") && !is_mla && !v_trans && n_stream == 1)) {
+            const char * planes = getenv("HIATTN_PLANES");
+            if (in_ram ? !is_mla || llama_memory_hybrid_idx::pool_rows_allowed(hparams, n_seq_max)
+                       : kv_size > 32768 && planes && atoi(planes) != 0 && !llama_hiattn_off() && !is_mla && !v_trans && n_stream == 1) {
                 typedef ggml_backend_buffer_type_t (*paged_fn)(ggml_backend_dev_t);
                 ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
                 auto fn = reg ? (paged_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_paged_buffer_type") : nullptr;
@@ -296,16 +321,12 @@ llama_kv_cache::llama_kv_cache(
         LLAMA_LOG_INFO("%s: %10s KV buffer size = %8.2f MiB\n", __func__, ggml_backend_buffer_name(buf), ggml_backend_buffer_get_size(buf)/1024.0/1024.0);
     }
 
-    // tell the backend where each layer is in the model: HIA reads more in shallow layers
+    // tell the backend where each layer is in the model, HIA reads more in shallow layers, and the settings of HIA
     for (const auto & layer : layers) {
-        typedef void (*layer_fn)(const ggml_tensor *, int, int);
-        if (!layer.k || !layer.k->buffer) {
-            continue;
-        }
-        auto * dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(layer.k->buffer));
-        auto * reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
-        if (auto fn = reg ? (layer_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_cache_layer") : nullptr) {
-            fn(layer.k, (int) layer.il, (int) n_layer);
+        // the cache that a shared layer comes from has told its own
+        if (!(share && other && share(layer.il) >= 0)) {
+            tell_layer(layer.k, (int) layer.il, (int) n_layer, hia ? hia_settings.c_str() : nullptr);
+            told_layers.push_back(layer.k);
         }
     }
 
@@ -925,7 +946,7 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
         }
 
         // indexed attention needs the cells in the order of the text without gaps
-        if (getenv("HIATTN")) {
+        if (!llama_hiattn_off() && (hia || getenv("HIATTN"))) {
             lctx->synchronize();
             updated = pack();
         }

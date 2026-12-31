@@ -59,6 +59,29 @@ struct server_run_opts {
 };
 
 // satisfies -Wmissing-declarations (used by llama command)
+// whether HIA (docs/hiattn.md) is on and can read this model, as far as that is known before it is loaded
+static bool server_hiattn_usable(const common_params & params) {
+    const char * env = getenv("HIATTN");
+    if ((env && strcmp(env, "0") == 0) || params.embedding || params.no_kv_offload || params.n_gpu_layers == 0 ||
+            params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_DISABLED) {
+        return false;
+    }
+    for (const ggml_type type : { params.cache_type_k, params.cache_type_v }) {
+        if (type != GGML_TYPE_F16 && type != GGML_TYPE_Q8_0) {
+            return false;
+        }
+    }
+    bool device = false;
+    for (size_t i = 0; i < ggml_backend_reg_count(); ++i) {
+        device = device || ggml_backend_reg_get_proc_address(ggml_backend_reg_get(i), "ggml_backend_cuda_cache_layer") != nullptr;
+    }
+    if (!device) {
+        return false;
+    }
+    const uint32_t n_ctx_min = common_get_gguf_info(params.model.path).hiattn_min;
+    return n_ctx_min > 0 && (params.n_ctx == 0 || (uint32_t) params.n_ctx >= n_ctx_min);
+}
+
 int llama_server(int argc, char ** argv);
 
 // to be used via CLI (argc / argv are used by router mode only)
@@ -147,6 +170,12 @@ static bool server_prepare_params(common_params & params, server_role_type role_
         // TODO @ngxson : fix this after the refactoring of the mtmd_encode interface, so the slots can run in parallel
         if (params.n_parallel != 1 && common_get_gguf_info(params.model.path).is_enc_dec) {
             SRV_WRN("%s", "encoder-decoder model, using n_parallel = 1\n");
+            params.n_parallel = 1;
+        }
+
+        if (params.n_parallel < 0 && server_hiattn_usable(params)) {
+            SRV_WRN("%s", "using 1 slot, as HIA needs: requests that come at the same time wait for each other; -np N gives N slots with full attention\n");
+
             params.n_parallel = 1;
         }
 

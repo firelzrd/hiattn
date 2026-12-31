@@ -2,22 +2,29 @@
 
 HIA makes long contexts faster on NVIDIA GPUs (CUDA) and AMD GPUs (HIP) without training or converting the model. Full attention reads every cell of the KV cache for every token. HIA keeps an index of the older cells, reads exactly only the cells that matter for the token, and lets summaries stand in for the rest. It can also move older cells out of VRAM when VRAM runs short.
 
-In the code and in all settings the name is `hiattn`. HIA is off unless it is switched on.
+In the code and in all settings the name is `hiattn`. HIA is on by default for every model that it can read. `HIATTN=0` turns all of it off.
 
 ## Quick start
 
-Settings are environment variables. They are read by any program that uses the CUDA or HIP backend, for example `llama-server`.
+There is nothing to switch on. Any program that keeps one text in a KV cache on the CUDA or HIP backend uses HIA from the length where it is faster, for example `llama-server`, which then has one slot unless `-np` says otherwise. When a context is created, one line in the log says whether HIA is on and with which kind of settings, or which requirement is not met.
 
-| Model | Settings |
+The settings are chosen from the model, which is recognised by its architecture and shape, not by its file name:
+
+| Model | Settings chosen |
 |---|---|
 | Qwen2.5-7B-Instruct-1M, Qwen2.5-14B-Instruct-1M | `HIATTN=1 HIATTN_PP=1 HIATTN_REST=2 HIATTN_READ_GROUPS=6144,1216,512,512 HIATTN_ALIKE=6 HIATTN_SUBS=32` |
 | Nanbeige4.3-3B | `HIATTN=1 HIATTN_PP=1 HIATTN_REST=2 HIATTN_READ=256 HIATTN_ALIKE=6 HIATTN_SUBS=32` |
 | Inkling-2-Mini | `HIATTN=1 HIATTN_PP=1 HIATTN_REST=2 HIATTN_READ=1216` |
 | Qwen4 (sparse attention of its own) | `HIATTN_OFFLOAD=1 HIATTN_POOL=1024`, without `HIATTN` |
+| Every other model that meets the [requirements](#requirements) | `HIATTN=1 HIATTN_PP=1 HIATTN_REST=2 HIATTN_READ_GROUPS=6144,2432,2432,2432 HIATTN_PP_READ=4096 HIATTN_ALIKE=6 HIATTN_SUBS=32` |
 
-- Add `HIATTN_PLANES=1` to the first three to move older cells out of VRAM when it runs short.
+- Replies in long contexts are close to those of full attention, not identical. With Qwen4 they are identical: only the place of its cells changes.
+- The last row is for models that nobody has tested. It reads more than any tested model needs, so it is slower than it could be. Compare it with full attention before you rely on it, and see [Main](#main) for the settings to change.
+- Settings are environment variables. One that you set always wins over the one chosen here, and the others stay as they are. `HIATTN_READ` also replaces the chosen `HIATTN_READ_GROUPS`, and `HIATTN_PP_READ` the chosen `HIATTN_PP_READ_GROUPS`.
+- `HIATTN=0` gives exactly the output of llama.cpp without HIA.
+- Set `HIATTN_PLANES=1` to move older cells out of VRAM when it runs short (not for Qwen4). It is not on by default.
 - Add `GGML_CUDA_P2P=1` when the model is split over GPUs that can reach each other directly.
-- These are not the defaults. The right read sizes depend on the model: Qwen2.5-7B loses accuracy without its `HIATTN_READ_GROUPS`.
+- The right read sizes depend on the model: Qwen2.5-7B loses accuracy without its `HIATTN_READ_GROUPS`.
 - Nanbeige4.3-3B found the same 159 of 160 hidden codes at 256k tokens with every read size from 64 to 6144 clusters, but fewer without `HIATTN_ALIKE` and `HIATTN_SUBS`. Generation at 131k on an RTX 3090: 37.0 tokens/s with `HIATTN_READ_GROUPS=6144,1216,512,512`, 44.3 with `HIATTN_READ=512`, 46.1 with 256, 46.7 with 128, 47.5 with 64.
 
 ## Requirements
@@ -28,8 +35,14 @@ HIA takes over an attention operation only if all of this holds. Otherwise full 
 - A KV cache in `f16` or `q8_0`, and 128 dimensions per head.
 - 3 to 8 query heads per key head.
 - One text in the cache: the cells follow the text, without gaps. See [Limits](#limits).
-- `llama-server` with `-np 1`: with several slots the cache holds several texts, and HIA is not used.
-- Enough cells: see `HIATTN_MIN` and `HIATTN_PP_MIN`.
+- `llama-server` therefore starts with 1 slot instead of 4 where HIA can be used: requests that come at the same time wait for each other. With `-np N` it has N slots, and with more than one HIA is not used. `HIATTN=0` brings back the 4 slots.
+- Text generation. Contexts that compute embeddings, encoders and training always use full attention.
+- Scores without a soft cap and without ALiBi.
+- A context of 4096 tokens or more, and enough cells in it: see `HIATTN_MIN` and `HIATTN_PP_MIN`.
+
+For Qwen4, whose cache is moved to RAM: an NVIDIA GPU, a context of more than 32768 tokens, `-np 1`, and enough free RAM for the whole cache. Without enough RAM the cache stays in VRAM, and a message says so.
+
+This frees VRAM and is faster in long contexts, but not in short ones. On two RTX 3090s, with Qwen4-35B-A3B Q2_K and a text of 39k tokens in a context of 65536, it read the prompt at 3,669 tokens/s and generated 103.7, against 4,753 and 109.1 with `HIATTN=0`. The output was identical. If your texts stay that short and the cache fits in VRAM, set `HIATTN=0`.
 
 ## AMD GPUs
 
@@ -62,7 +75,7 @@ The whole 131k take 366 s with full attention and 221 s with HIA on the Radeon (
 
 ## Where HIA takes over
 
-Below some length full attention is faster: it reads every cell, but a short cache is quick to read, and the index has a fixed cost. Where the two meet depends on the GPU, the model and the cache type. So unless `HIATTN_MIN` (tokens) or `HIATTN_PP_MIN` (prompts) is set, HIA measures it once, before the first graph that needs it:
+Below some length full attention is faster: it reads every cell, but a short cache is quick to read, and the index has a fixed cost. Where the two meet depends on the GPU, the model and the cache type. So unless `HIATTN_MIN` (tokens) or `HIATTN_PP_MIN` (prompts) is set, HIA measures it once per model and cache type, when the context first reaches 4096 cells:
 
 - One layer like the model's (its heads, its cache types) is timed on random cells: full attention and HIA, at 32768 and 131072 cells for tokens, at 16384 and 65536 for a ubatch of the prompt. HIA is timed for each quarter of the layers and averaged.
 - Both times are taken as lines in the length. HIA takes over where they cross, at 4096 cells at least. If full attention stays faster, HIA is not used.
@@ -116,12 +129,14 @@ With pruning, 254k tokens, hidden codes found out of 40 per set, against none pr
 
 ## Settings
 
+The defaults below are those without a choice for the model. What is chosen for the model is in the [Quick start](#quick-start).
+
 ### Main
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `HIATTN` | unset | Set to use HIA for generation. Any value counts, even `0`: unset it to switch HIA off |
-| `HIATTN_MIN` | measured | Cells from which generation uses HIA. Unset: measured on the GPU before the first token (see [Where HIA takes over](#where-hia-takes-over)) |
+| `HIATTN` | on if the requirements are met | `0`: everything is off, `HIATTN_OFFLOAD` and `HIATTN_PLANES` too. Any other value: on, for caches as well that HIA would leave alone by default |
+| `HIATTN_MIN` | measured | Cells from which generation uses HIA. Unset: measured on the GPU before the first token from 4096 cells (see [Where HIA takes over](#where-hia-takes-over)) |
 | `HIATTN_READ` | 512 | Clusters read exactly per key head and token. More is closer to full attention, and slower |
 | `HIATTN_READ_GROUPS` | unset | `a,b,c,d`: `HIATTN_READ` for the four quarters of the model's layers, from the first (layers 0-6, 7-13, 14-20 and 21-27 of 28) |
 | `HIATTN_REST` | 0 | What stands in for unread clusters of opened chunks. 0: a summary per cluster. 1: one per chunk for all its unread clusters. 2: the mean of the chunk, which needs the least memory. 3: nothing |
@@ -136,8 +151,8 @@ With pruning, 254k tokens, hidden codes found out of 40 per set, against none pr
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `HIATTN_PP` | 0 | 1: prompts use HIA as well |
-| `HIATTN_PP_MIN` | measured | Cells from which prompts use HIA. Unset: measured on the GPU before the first prompt of 32 tokens or more |
+| `HIATTN_PP` | 0 | 1: prompts use HIA as well. Chosen for every model that uses HIA |
+| `HIATTN_PP_MIN` | measured | Cells from which prompts use HIA. Unset: measured on the GPU before the first prompt of 32 tokens or more from 4096 cells |
 | `HIATTN_PP_READ` | 2048 | Clusters read exactly per key head and piece of a prompt |
 | `HIATTN_PP_READ_GROUPS` | unset | `a,b,c,d`: `HIATTN_PP_READ` by layer, as above |
 | `HIATTN_PP_QUERIES` | 16 | Tokens of a piece that take part in the choice, at most 16 |
@@ -159,8 +174,8 @@ With `HIATTN_OFFLOAD=1` the whole cache is in RAM, with its newest cells and a p
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `HIATTN_OFFLOAD` | 0 | 1: keep long caches in RAM |
-| `HIATTN_POOL` | 0 | MiB of VRAM per GPU for copies of cells that were read |
+| `HIATTN_OFFLOAD` | 1 for Qwen4 with one sequence, else 0 | 1: keep caches of more than 32768 cells in RAM. If there is not enough RAM they stay in VRAM |
+| `HIATTN_POOL` | 1024 for Qwen4, else 0 | MiB of VRAM per GPU for copies of cells that were read |
 | `HIATTN_POOL_KEYS` | 60 | Percent of the pool for keys. Not used by Qwen4 |
 | `HIATTN_POOL_BITS` | 4 | 4, or 8 for copies in the format of the cache. Qwen2.5-7B needs 8. Not used by Qwen4 |
 | `HIATTN_HOT` | 4096 | Newest cells kept in VRAM, at least 1024 |
@@ -213,24 +228,24 @@ With `HIATTN_OFFLOAD=1` the whole cache is in RAM, with its newest cells and a p
 - A context shift leaves a gap in the cells. With HIA on, the cells are moved together and the index is built again. Where that is not possible, or if a part is removed without a shift, full attention is used until the cache is cleared, and a message says so once.
 - After pruning, a saved state holds the means of the pruned chunks, not their cells.
 - The index is not part of a saved state. It is built again from the cells after the state is loaded.
+- Contexts of one process share the work space of a GPU. They can use HIA in turns or from several threads, but the graphs of one wait for those of the other.
 - HIA is an approximation. Compare it with full attention on your own model, with facts hidden in a long text as well as with the likelihood of a text.
 
 ## Not implemented
 
 - Moving planes to an SSD. `HIATTN_SSD_DIR`, `HIATTN_SSD_MAX` and `HIATTN_SSD_WRITES` are read, but have no effect yet.
-- Choosing the settings from the model.
 
 ## Using HIA in another engine
 
 HIA lives in the CUDA backend and needs only this from the engine (`ggml-cuda/hiattn.h`):
 
 1. Attention as one flash attention op over a KV cache, with a mask. HIA takes the op over (`ggml_cuda_hiattn`) or leaves it to full attention.
-2. Before a cache is used, the layer of each key tensor and the number of layers of the model (`ggml_cuda_hiattn_layer`). Settings by group of layers use it.
+2. Before a cache is used, the layer of each key tensor, the number of layers of the model, and the settings for the model (`ggml_cuda_hiattn_layer`). Settings by group of layers use the layer. A cache without settings uses HIA only if `HIATTN` is set. Once more before the cache is freed, with layer -1.
 3. Before cells are written, which cells, and whether the cells still hold one text without gaps (`ggml_cuda_hiattn_written`). The index follows the writes, so a new prompt does not build it again.
-4. Before each graph, a call between graphs (`ggml_cuda_hiattn_prepare`). Chunks are closed, moved and pruned there. An engine that records CUDA graphs records them again when `ggml_cuda_hiattn_epoch` changes.
+4. Before each graph, a call between graphs (`ggml_cuda_hiattn_prepare`). Chunks are closed, moved and pruned there. An engine that records CUDA graphs records them again when `ggml_cuda_hiattn_graph_state` changes, and holds `ggml_cuda_hiattn_lock` while a graph is computed.
 5. When the host reads or writes cells, and when a cache buffer is freed (`ggml_cuda_hiattn_access`, `ggml_cuda_hiattn_freed`).
 
-In llama.cpp, points 2 and 3 are calls from `llama_kv_cache` through `ggml_backend_reg_get_proc_address` (`ggml_backend_cuda_cache_layer`, `ggml_backend_cuda_cache_written`), and the others are in `ggml-cuda.cu`. Nothing in HIA depends on the model: the same code runs on Qwen2.5 and Inkling-2, with relative position biases and sliding-window layers.
+In llama.cpp, points 2 and 3 are calls from `llama_kv_cache` through `ggml_backend_reg_get_proc_address` (`ggml_backend_cuda_cache_layer`, `ggml_backend_cuda_cache_written`), and the others are in `ggml-cuda.cu`. The settings for each model are in `src/llama-hiattn.cpp`. Nothing else in HIA depends on the model: the same code runs on Qwen2.5 and Inkling-2, with relative position biases and sliding-window layers.
 
 ## Source files
 

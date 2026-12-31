@@ -1542,16 +1542,12 @@ static bool ha_ranks_sub() {
     static const bool on = getenv("HIATTN_SPREAD") == nullptr;
     return on;
 }
+// Two settings that can differ between caches. The engine sets them before it calls anything here for a cache (ha_use).
+static int ha_subs_now = 8, ha_alike_now = 0;
 // HIATTN_SUBS: the number of means per chunk, 8, 16 or 32
-static int ha_subs() {
-    static const int n = getenv("HIATTN_SUBS") ? atoi(getenv("HIATTN_SUBS")) : 8;
-    return n >= 32 ? 32 : n >= 16 ? 16 : 8;
-}
+static int ha_subs() { return ha_subs_now >= 32 ? 32 : ha_subs_now >= 16 ? 16 : 8; }
 // HIATTN_ALIKE=n: the keys of a mean are not neighbours but, after n rounds of k-means, alike (their number then varies)
-static int ha_alike() {
-    static const int n = getenv("HIATTN_ALIKE") ? atoi(getenv("HIATTN_ALIKE")) : 0;
-    return n < 0 ? 0 : n > 32 ? 32 : n;
-}
+static int ha_alike() { return ha_alike_now < 0 ? 0 : ha_alike_now > 32 ? 32 : ha_alike_now; }
 static float ha_spread() {
     static const float a = getenv("HIATTN_SPREAD") ? (float) atof(getenv("HIATTN_SPREAD")) : 1.0f;
     return a;
@@ -1648,10 +1644,13 @@ struct ha_space {
     long long n_kv = 0;
 };
 
+static int ha_space_moves = 0;      // how often a work space got a new address: recorded CUDA graphs are stale then
+
+struct ha_work { void * p = nullptr; size_t size = 0; long long chunks = 0; ha_space S; };
+static std::map<int, ha_work> & ha_works() { static std::map<int, ha_work> all; return all; }
+
 static ha_space & ha_space_for(int device, int H, long long cells) {
-    struct ha_work { void * p = nullptr; size_t size = 0; long long chunks = 0; ha_space S; };
-    static std::map<int, ha_work> works;
-    ha_work & W = works[device];
+    ha_work & W = ha_works()[device];
     ha_space & S = W.S;
     const int per_chunk = HA_CHUNK / HA_CLUSTER;
     S.xmax = ha_budget() * (per_chunk > HA_FANOUT ? per_chunk : HA_FANOUT) + HA_FANOUT;
@@ -1667,6 +1666,7 @@ static ha_space & ha_space_for(int device, int H, long long cells) {
         cudaFree(W.p);
         HA_CHECK(cudaMalloc(&W.p, bytes));
         W.size = bytes;
+        ha_space_moves++;
         S.layer = 1 << 30;
         S.mask = nullptr;
     }

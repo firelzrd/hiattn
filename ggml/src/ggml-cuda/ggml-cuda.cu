@@ -1331,14 +1331,12 @@ static ggml_backend_buffer_t ggml_backend_cuda_buffer_type_alloc_buffer(ggml_bac
     ggml_cuda_set_device(buft_ctx->device);
 
     if (buft_ctx->paged) {
-        void * base = ggml_cuda_pages_alloc(buft_ctx->device, size);
-        if (!base) {
-            GGML_LOG_ERROR("%s: no host pages for %.2f MiB\n", __func__, size / 1024.0 / 1024.0);
-            return nullptr;
+        if (void * base = ggml_cuda_pages_alloc(buft_ctx->device, size)) {
+            ggml_backend_cuda_buffer_context * ctx = new ggml_backend_cuda_buffer_context(buft_ctx->device, base);
+            ctx->paged = true;
+            return ggml_backend_buffer_init(buft, ggml_backend_cuda_buffer_interface, ctx, size);
         }
-        ggml_backend_cuda_buffer_context * ctx = new ggml_backend_cuda_buffer_context(buft_ctx->device, base);
-        ctx->paged = true;
-        return ggml_backend_buffer_init(buft, ggml_backend_cuda_buffer_interface, ctx, size);
+        GGML_LOG_WARN("%s: not enough RAM for %.2f MiB of the KV cache, it stays in VRAM\n", __func__, size / 1024.0 / 1024.0);
     }
 
     void * dev_ptr;
@@ -2986,7 +2984,7 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             ggml_cuda_op_argsort(ctx, dst);
             break;
         case GGML_OP_FLASH_ATTN_EXT:
-            if (getenv("HIATTN_CHECK") && (dst->src[0]->ne[1] == 1 || ggml_cuda_hiattn_prompt_applies(dst->src[1]->ne[1]))) {
+            if (getenv("HIATTN_CHECK") && (dst->src[0]->ne[1] == 1 || ggml_cuda_hiattn_prompt_applies(dst->src[1]))) {
                 // run both and report how far the indexed result is from full attention
                 const size_t n = ggml_nelements(dst);
                 std::vector<float> full(n), ours(n);
@@ -3090,6 +3088,7 @@ static const char * ggml_backend_cuda_get_name(ggml_backend_t backend) {
 static void ggml_backend_cuda_free(ggml_backend_t backend) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *)backend->context;
 
+    ggml_cuda_hiattn_context_freed(*cuda_ctx);
     delete cuda_ctx;
     delete backend;
 }
@@ -3232,9 +3231,9 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
         // indexed attention can be captured (its launches depend on n_kv only), but not while it is checked or timed, and
         // not for prompts, whose pieces are laid out on the host
         if (node->op == GGML_OP_FLASH_ATTN_EXT &&
-            ((node->src[0]->ne[1] == 1 && ggml_cuda_hiattn_applies(node->src[1]->ne[1]) &&
+            ((node->src[0]->ne[1] == 1 && ggml_cuda_hiattn_applies(node->src[1]) &&
               (getenv("HIATTN_CHECK") || getenv("HIATTN_PROF") || getenv("HIATTN_NOGRAPH"))) ||
-             (node->src[0]->ne[1] > 1 && ggml_cuda_hiattn_prompt_applies(node->src[1]->ne[1])))) {
+             (node->src[0]->ne[1] > 1 && ggml_cuda_hiattn_takes(node)))) {
             use_cuda_graph = false;
             break;
         }
@@ -3270,13 +3269,10 @@ static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx
     const void * graph_key = ggml_cuda_graph_get_key(cgraph);
     ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
 
-    // indexed attention is switched by HIATTN while a program runs: a graph recorded with the other attention is stale
-    static std::map<const void *, int> hiattn_on;
-    const int hiattn = getenv("HIATTN") != nullptr ? 1 + ggml_cuda_hiattn_epoch() : 0;
-    const auto seen = hiattn_on.find(graph_key);
-    const bool hiattn_changed = seen != hiattn_on.end() && seen->second != hiattn;
-    hiattn_on[graph_key] = hiattn;
-    if (hiattn_changed) {
+    // indexed attention can change while a program runs: a graph recorded with the other attention is stale
+    const int hiattn = ggml_cuda_hiattn_graph_state();
+    if (graph->hiattn != hiattn) {
+        graph->hiattn = hiattn;
         graph->uid = 0;
         graph->node_props.clear();
     }
@@ -3687,6 +3683,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
 
     ggml_cuda_set_device(cuda_ctx->device);
 
+    const auto hiattn_lock = ggml_cuda_hiattn_lock();
     ggml_cuda_pages_prepare(cuda_ctx->device, cgraph);
     ggml_cuda_hiattn_prepare(*cuda_ctx, cgraph);
     ggml_cuda_rows_prepare(*cuda_ctx, cgraph);

@@ -1,6 +1,7 @@
 // Indexed (hierarchical sparse) attention, in place of the flash attention of a long context. Used for one text whose cells
 // follow each other, K and V in f16 or q8_0, causal attention; everything else is left to full attention.
-// Enabled with HIATTN=1. All settings, their defaults and the limits are in docs/hiattn.md: keep it up to date.
+// On for the caches whose engine says so (ggml_cuda_hiattn_layer), HIATTN=0 turns it off.
+// All settings, their defaults and the limits are in docs/hiattn.md: keep it up to date.
 // examples/hiattn-eval compares indexed and full attention on long texts.
 //
 // The KV cache is read where it is. Summaries are built here, lazily, as chunks of 128 cells complete: the means of
@@ -15,39 +16,130 @@
 #include "hiattn/limits.h"
 
 #include <algorithm>
+#include <atomic>
 #include <climits>
 #include <cmath>
+#include <memory>
+#include <mutex>
+#include <string>
 #include <vector>
 
+// ---------------------------------------------------------------- settings
+static std::recursive_mutex ha_mutex;           // contexts of several threads share the indexes and the work space
+static std::atomic<bool> ha_used{false};        // whether any cache can use HIA: nothing is locked before that
+static bool ha_measuring = false;
+static int ha_turns = 0;                        // counts how often another context got the work space of a device
 
-
-// clusters read exactly per key head and token (HIATTN_READ)
-static int ha_kread() {
-    static const int k = getenv("HIATTN_READ") ? atoi(getenv("HIATTN_READ")) : 512;
-    return k < 1 ? 1 : k > ha_budget() * HA_CHUNK / HA_CLUSTER ? ha_budget() * HA_CHUNK / HA_CLUSTER : k;
+std::unique_lock<std::recursive_mutex> ggml_cuda_hiattn_lock() {
+    if (!ha_used && getenv("HIATTN")) ha_used = true;
+    return ha_used ? std::unique_lock<std::recursive_mutex>(ha_mutex) : std::unique_lock<std::recursive_mutex>();
 }
 
-// where the layer of each cache tensor is in the model, as the cache tells it (ggml_backend_cuda_cache_layer)
-struct ha_depth { int layer, layers; };
+// HIATTN_READ_GROUPS and HIATTN_PP_READ_GROUPS override the read size by group of layers (ha_group_of)
+struct ha_read_groups {
+    int n[4] = {0, 0, 0, 0}, same = 0;
+    bool given = false;
+    void set(const std::string & groups, int other) {
+        given = sscanf(groups.c_str(), "%d,%d,%d,%d", n, n + 1, n + 2, n + 3) == 4;
+        same = other;
+    }
+    int of(int group) const {
+        const int k = given && group >= 0 ? n[group] : same, most = ha_open_of(group) * HA_CHUNK / HA_CLUSTER;
+        return k < 1 ? 1 : k > most ? most : k;
+    }
+};
+
+// The settings that can differ between caches. A cache brings those for its model as words like the environment variables
+// ("HIATTN=1 HIATTN_REST=2"); a variable that the user sets always wins. Caches with the same words share one of these, and
+// with it the measured switch points.
+struct ha_config {
+    bool on, pp;
+    int rest, subs, alike;
+    ha_read_groups read, pp_read;
+    // the cells from which tokens and prompts use HIA: HIATTN_MIN and HIATTN_PP_MIN, else measured on the device (ha_measure)
+    long long gen_from, pp_from, gen_least, pp_least;
+    bool gen_done, pp_done;
+
+    explicit ha_config(const std::string & words) {
+        const auto env = [](const char * name) { const char * e = getenv(name); return std::string(e ? e : ""); };
+        const auto own = [&](const char * name) {
+            const std::string key = std::string(" ") + name + "=", all = " " + words;
+            const size_t at = all.find(key);
+            return at == std::string::npos ? std::string() : all.substr(at + key.size(), all.find(' ', at + 1) - at - key.size());
+        };
+        const auto get = [&](const char * name, long long otherwise) {
+            const std::string e = env(name), w = e.empty() ? own(name) : e;
+            return w.empty() ? otherwise : atoll(w.c_str());
+        };
+        const auto sizes = [&](ha_read_groups & R, const char * name, const char * by_group, int otherwise) {
+            const std::string e = env(by_group);
+            // one size from the user replaces the groups of the model
+            R.set(!e.empty() ? e : env(name).empty() ? own(by_group) : std::string(), (int) get(name, otherwise));
+        };
+        on = own("HIATTN") == "1";
+        pp = get("HIATTN_PP", 0) != 0;
+        rest = (int) get("HIATTN_REST", 0);
+        subs = (int) get("HIATTN_SUBS", 8);
+        alike = (int) get("HIATTN_ALIKE", 0);
+        sizes(read, "HIATTN_READ", "HIATTN_READ_GROUPS", 512);
+        sizes(pp_read, "HIATTN_PP_READ", "HIATTN_PP_READ_GROUPS", 2048);
+        gen_from = gen_least = get("HIATTN_MIN", 65536);
+        pp_from = pp_least = get("HIATTN_PP_MIN", 24576);
+        gen_done = !env("HIATTN_MIN").empty();
+        pp_done = !env("HIATTN_PP_MIN").empty();
+    }
+    // HIATTN is read each time: a program may switch it
+    bool active() const {
+        const char * e = getenv("HIATTN");
+        return e && *e ? strcmp(e, "0") != 0 : on;
+    }
+    long long gen_min() const { return ha_measuring ? 0 : gen_from; }
+    long long pp_min() const { return ha_measuring ? 0 : pp_from; }
+};
+
+static ha_config * ha_config_for(const std::string & words) {
+    static std::map<std::string, std::unique_ptr<ha_config>> all;
+    auto & C = all[words];
+    if (!C) C = std::make_unique<ha_config>(words);
+    return C.get();
+}
+
+// where the layer of each cache tensor is in the model and its settings, as the cache tells it (ggml_backend_cuda_cache_layer)
+struct ha_depth { int layer, layers; ha_config * config; };
 static std::map<const ggml_tensor *, ha_depth> & ha_depths() { static std::map<const ggml_tensor *, ha_depth> m; return m; }
 
-void ggml_cuda_hiattn_layer(const ggml_tensor * k, int layer, int layers) {
+static const ggml_tensor * ha_base(const ggml_tensor * k) {
     while (k->view_src) k = k->view_src;
-    ha_depths()[k] = {layer, layers};
+    return k;
 }
+
+// a tensor that no cache has told of: off unless the user sets HIATTN
+static ha_config & ha_config_of(const ggml_tensor * k) {
+    const auto it = ha_depths().find(ha_base(k));
+    return it != ha_depths().end() && it->second.config ? *it->second.config : *ha_config_for("");
+}
+
+// the settings of the cache that is read now
+static ha_config * ha_now = nullptr;
+static void ha_use(ha_config & C) {
+    ha_now = &C;
+    ha_subs_now = C.subs;
+    ha_alike_now = C.alike;
+}
+static int ha_kread_of(int group) { return ha_now->read.of(group); }
+static int ha_pp_kread_of(int group) { return ha_now->pp_read.of(group); }
+static int ha_rest_mode() { return ha_now->rest; }
 
 // the layer a key tensor belongs to; without word from the cache, from the name of the tensor it is a view of
 // ("cache_k_l12"), and 28 layers are assumed. -1: unknown
 static ha_depth ha_depth_of(const ggml_tensor * t) {
-    const ggml_tensor * base = t;
-    while (base->view_src) base = base->view_src;
-    const auto it = ha_depths().find(base);
+    const auto it = ha_depths().find(ha_base(t));
     if (it != ha_depths().end()) return it->second;
     for (; t; t = t->view_src) {
         const char * at = strstr(t->name, "cache_k_l");
-        if (at) return {atoi(at + 9), 28};
+        if (at) return {atoi(at + 9), 28, nullptr};
     }
-    return {-1, 0};
+    return {-1, 0, nullptr};
 }
 static int ha_layer_of(const ggml_tensor * t) { return ha_depth_of(t).layer; }
 
@@ -57,44 +149,8 @@ static int ha_group_of(const ggml_tensor * t) {
     return d.layer < 0 || d.layers < 1 ? -1 : std::min(3, d.layer * 4 / d.layers);
 }
 
-// HIATTN_READ_GROUPS and HIATTN_PP_READ_GROUPS override the read size by group of layers (ha_group_of)
-struct ha_read_groups {
-    int n[4] = {0, 0, 0, 0};
-    bool given;
-    ha_read_groups(const char * name) { given = getenv(name) && sscanf(getenv(name), "%d,%d,%d,%d", n, n + 1, n + 2, n + 3) == 4; }
-    int of(int group, int other) const {
-        const int k = given && group >= 0 ? n[group] : other, most = ha_open_of(group) * HA_CHUNK / HA_CLUSTER;
-        return k < 1 ? 1 : k > most ? most : k;
-    }
-};
-static int ha_kread_of(int group) {
-    static const ha_read_groups groups("HIATTN_READ_GROUPS");
-    return groups.of(group, ha_kread());
-}
-static int ha_pp_kread_of(int group) {
-    static const ha_read_groups groups("HIATTN_PP_READ_GROUPS");
-    static const int same = getenv("HIATTN_PP_READ") ? atoi(getenv("HIATTN_PP_READ")) : 2048;
-    return groups.of(group, same);
-}
-
 // the cells the KV cache can hold: the length of the tensor the keys are a view of
-static long long ha_cache_cells(const ggml_tensor * k) {
-    while (k->view_src) k = k->view_src;
-    return k->ne[1];
-}
-
-// the cells from which tokens and prompts use HIA: HIATTN_MIN and HIATTN_PP_MIN, else measured on the device (ha_measure);
-// 0 while it measures
-static long long ha_gen_from = -1, ha_pp_from = -1;
-static bool ha_measuring = false;
-static long long ha_min_cells() {
-    if (ha_gen_from < 0) ha_gen_from = getenv("HIATTN_MIN") ? atoll(getenv("HIATTN_MIN")) : 65536;
-    return ha_measuring ? 0 : ha_gen_from;
-}
-static long long ha_pp_min() {
-    if (ha_pp_from < 0) ha_pp_from = getenv("HIATTN_PP_MIN") ? atoll(getenv("HIATTN_PP_MIN")) : 24576;
-    return ha_measuring ? 0 : ha_pp_from;
-}
+static long long ha_cache_cells(const ggml_tensor * k) { return ha_base(k)->ne[1]; }
 
 // the kernels are written for warps of 32 lanes; AMD GPUs with 64 (GCN, CDNA) would choose wrong clusters
 static bool ha_lanes_ok() {
@@ -117,13 +173,10 @@ static bool ha_lanes_ok() {
 #endif
 }
 
-bool ggml_cuda_hiattn_applies(long long n_kv) {
-    return getenv("HIATTN") != nullptr && ha_lanes_ok() && n_kv >= ha_min_cells();   // read each time: a program may switch it
-}
-
-static int ha_rest_mode() {
-    static const int mode = getenv("HIATTN_REST") ? atoi(getenv("HIATTN_REST")) : 0;
-    return mode;
+bool ggml_cuda_hiattn_applies(const ggml_tensor * k) {
+    const auto lock = ggml_cuda_hiattn_lock();
+    const ha_config & C = ha_config_of(k);
+    return C.active() && ha_lanes_ok() && k->ne[1] >= C.gen_min();
 }
 
 // by the address of the keys of the cache
@@ -325,7 +378,7 @@ static void ha_fold_graph(ggml_backend_cuda_context & ctx, const ggml_cgraph * c
         const size_t row = HA_FOLD_BYTES / HA_CHUNK;
         const long long done = w == ha_writes().end() ? 0 : std::min({w->second.end, w->second.fresh, n_kv});    // written by the graphs before
         if (check || k->type != GGML_TYPE_Q8_0 || k->nb[2] != row || k->nb[1] != row * H || !ggml_cuda_hiattn_takes(node) ||
-            !ggml_cuda_hiattn_applies(n_kv) || !ggml_cuda_hiattn_prompt_applies(n_kv) || done < std::max(ha_min_cells(), ha_pp_min())) {
+            !ggml_cuda_hiattn_applies(k) || !ggml_cuda_hiattn_prompt_applies(k) || done < std::max(ha_config_of(k).gen_min(), ha_config_of(k).pp_min())) {
             ha_unfold_from(k->data, 0, st);
             continue;
         }
@@ -345,9 +398,13 @@ static void ha_fold_graph(ggml_backend_cuda_context & ctx, const ggml_cgraph * c
     }
 }
 
-bool ggml_cuda_hiattn_folds() { return !ha_folded().empty(); }
+bool ggml_cuda_hiattn_folds() {
+    const auto lock = ggml_cuda_hiattn_lock();
+    return !ha_folded().empty();
+}
 
 void ggml_cuda_hiattn_access(const void * at, size_t size) {
+    const auto lock = ggml_cuda_hiattn_lock();
     if (!ha_folded().empty()) ha_unfold_at(at, size, cudaStreamPerThread, true);
     if (size == 0 || !ggml_cuda_pages_elastic(at)) return;
     const char * a = (const char *) at, * b = a + size;
@@ -362,6 +419,7 @@ void ggml_cuda_hiattn_access(const void * at, size_t size) {
 }
 
 void ggml_cuda_hiattn_freed(const void * base, size_t size) {
+    const auto lock = ggml_cuda_hiattn_lock();
     const char * a = (const char *) base;
     for (auto it = ha_folded().begin(); it != ha_folded().end();) {
         const char * key = (const char *) it->first;
@@ -382,9 +440,54 @@ void ggml_cuda_hiattn_freed(const void * base, size_t size) {
     }
 }
 
-// the caches this graph reads and writes get their memory, and make room for it if they must
-int ggml_cuda_hiattn_epoch() { return ha_epoch; }
+void ggml_cuda_hiattn_layer(const ggml_tensor * k, int layer, int layers, const char * settings) {
+    if (settings) ha_used = true;
+    const auto lock = ggml_cuda_hiattn_lock();
+    k = ha_base(k);
+    if (layer >= 0) {
+        ha_depths()[k] = {layer, layers, settings ? ha_config_for(settings) : nullptr};
+        return;
+    }
+    // the cache is about to be freed: another one at its address starts without an index
+    ha_depths().erase(k);
+    const auto L = ha_layers().find(k->data);
+    if (L != ha_layers().end() || ha_folded().count(k->data)) {
+        CUDA_CHECK(cudaDeviceSynchronize());
+        ggml_cuda_hiattn_freed(k->data, ggml_nbytes(k));
+        const auto left = ha_layers().find(k->data);
+        if (left != ha_layers().end()) {
+            left->second.release();
+            ha_layers().erase(left);
+        }
+    }
+    ha_writes().erase(k->data);
+}
 
+int ggml_cuda_hiattn_graph_state() {
+    const auto lock = ggml_cuda_hiattn_lock();
+    const char * e = getenv("HIATTN");
+    return (ha_epoch + ha_space_moves) * 3 + (!e || !*e ? 0 : strcmp(e, "0") != 0 ? 1 : 2);
+}
+
+// Another context may still use the work space of this device, and the layouts in it are for its caches.
+static std::map<int, const void *> & ha_owners() { static std::map<int, const void *> all; return all; }
+static void ha_take_turn(const ggml_backend_cuda_context & ctx) {
+    const void * & owner = ha_owners()[ctx.device];
+    if (owner == &ctx) return;
+    CUDA_CHECK(cudaDeviceSynchronize());
+    owner = &ctx;
+    ha_turns++;
+    const auto W = ha_works().find(ctx.device);
+    if (W == ha_works().end()) return;
+    W->second.S.layer = 1 << 30;
+    W->second.S.mask = nullptr;
+}
+void ggml_cuda_hiattn_context_freed(const ggml_backend_cuda_context & ctx) {
+    const auto lock = ggml_cuda_hiattn_lock();
+    for (auto & it : ha_owners()) if (it.second == &ctx) it.second = nullptr;
+}
+
+// the caches this graph reads and writes get their memory, and make room for it if they must
 static void ha_make_room(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph) {
     std::vector<std::pair<const char *, const char *>> ranges;
     ggml_cuda_pages_elastic_ranges(ctx.device, ranges);
@@ -408,7 +511,7 @@ static void ha_make_room(ggml_backend_cuda_context & ctx, const ggml_cgraph * cg
             const auto L = ha_layers().find(k->data);
             if (L != ha_layers().end() && L->second.state && L->second.planes.store) {
                 // closed chunks are for indexed attention only, of tokens and of prompts
-                if (check || !ggml_cuda_hiattn_takes(node) || !ggml_cuda_hiattn_applies(n_kv) || !ggml_cuda_hiattn_prompt_applies(n_kv)) {
+                if (check || !ggml_cuda_hiattn_takes(node) || !ggml_cuda_hiattn_applies(k) || !ggml_cuda_hiattn_prompt_applies(k)) {
                     ha_restore(k->data, ctx.stream());
                 } else {
                     u.L = &L->second;
@@ -521,8 +624,10 @@ static bool ha_one_rest() { return ha_rest_mode() != 0; }
 // that stays inside one chunk choosing together (HIATTN_PP_QUERIES of them, default 16) the HIATTN_PP_READ clusters
 // (default 2048) it reads; the chosen rows go through the flash attention kernels.
 
-bool ggml_cuda_hiattn_prompt_applies(long long n_kv) {
-    return getenv("HIATTN") && getenv("HIATTN_PP") && atoi(getenv("HIATTN_PP")) != 0 && ha_lanes_ok() && n_kv >= ha_pp_min();
+bool ggml_cuda_hiattn_prompt_applies(const ggml_tensor * k) {
+    const auto lock = ggml_cuda_hiattn_lock();
+    const ha_config & C = ha_config_of(k);
+    return C.active() && C.pp && ha_lanes_ok() && k->ne[1] >= C.pp_min();
 }
 
 // flash attention of the op `like` on other tensors
@@ -610,6 +715,7 @@ namespace ha_q8 {
 
 // ---------------------------------------------------------------- entry
 void ggml_cuda_hiattn_written(const ggml_tensor * k, int64_t first, int64_t last, bool in_order) {
+    const auto lock = ggml_cuda_hiattn_lock();
     ha_written & W = ha_writes()[k->data];
     if (W.in_order != in_order) ha_epoch++;
     W.in_order = in_order;
@@ -622,25 +728,24 @@ void ggml_cuda_hiattn_written(const ggml_tensor * k, int64_t first, int64_t last
 static bool ha_shape_ok(const ggml_tensor * dst, bool lengths);
 static void ha_measure(ggml_backend_cuda_context & ctx, const ggml_tensor * like, bool prompt);
 
+#define HA_LEAST 4096
 void ggml_cuda_hiattn_prepare(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph) {
-    // the switch points not given are measured once, on the first op of each kind that HIA could take
-    static bool gen_done = false, pp_done = false;
-    const bool on = getenv("HIATTN") != nullptr && ha_lanes_ok(), pp_on = on && getenv("HIATTN_PP") && atoi(getenv("HIATTN_PP")) != 0;
-    if ((on && !gen_done) || (pp_on && !pp_done)) {
-        gen_done = gen_done || getenv("HIATTN_MIN");
-        pp_done = pp_done || getenv("HIATTN_PP_MIN");
-        for (int i = 0; i < ggml_graph_n_nodes((ggml_cgraph *) cgraph); i++) {
-            const ggml_tensor * node = ggml_graph_node((ggml_cgraph *) cgraph, i);
-            if (node->op != GGML_OP_FLASH_ATTN_EXT || !ha_shape_ok(node, false)) continue;
-            const int n_q = node->src[0]->ne[1];
-            if (on && !gen_done && n_q == 1) {
-                ha_measure(ctx, node, false);
-                gen_done = true;
-            } else if (pp_on && !pp_done && n_q >= 32) {
-                ha_measure(ctx, node, true);
-                pp_done = true;
-            }
+    // The switch points not given are measured once per model, on the first op of each kind that HIA could take. HIA is never
+    // used below HA_LEAST cells, so shorter contexts do not measure
+    for (int i = 0; ha_used && i < ggml_graph_n_nodes((ggml_cgraph *) cgraph); i++) {
+        const ggml_tensor * node = ggml_graph_node((ggml_cgraph *) cgraph, i);
+        if (node->op != GGML_OP_FLASH_ATTN_EXT) continue;
+        ha_config & C = ha_config_of(node->src[1]);
+        if (!C.active() || !ha_lanes_ok()) continue;
+        const int n_q = node->src[0]->ne[1];
+        const bool prompt = n_q > 1;
+        if (node->src[1]->ne[1] >= HA_LEAST && (prompt ? C.pp && !C.pp_done && n_q >= 32 : !C.gen_done) && ha_shape_ok(node, false)) {
+            ha_take_turn(ctx);
+            ha_use(C);
+            ha_measure(ctx, node, prompt);
+            (prompt ? C.pp_done : C.gen_done) = true;
         }
+        if (ggml_cuda_hiattn_takes(node)) ha_take_turn(ctx);
     }
     ha_fold_graph(ctx, cgraph);
     static const int every = getenv("HIATTN_POOL_STAT") ? atoi(getenv("HIATTN_POOL_STAT")) : 0;
@@ -715,8 +820,15 @@ void ggml_cuda_hiattn_prepare(ggml_backend_cuda_context & ctx, const ggml_cgraph
     if (report) fprintf(stderr, "hiattn: chunks summarised so far %lld, dropped %lld\n", built, dropped);
 }
 
-bool ggml_cuda_hiattn_applies_any(long long n_kv) {
-    return ggml_cuda_hiattn_applies(n_kv) || ggml_cuda_hiattn_prompt_applies(n_kv);
+bool ggml_cuda_hiattn_left_over(const ggml_tensor * dst) {
+    const auto lock = ggml_cuda_hiattn_lock();
+    if (ha_measuring) return true;
+    const ha_config & C = ha_config_of(dst->src[1]);
+    if (!C.active() || !ha_lanes_ok() || ggml_get_op_params_i32(dst, 5) != 0) return false;
+    // the switch points may have been others when the room was reserved
+    const long long n_kv = dst->src[1]->ne[1];
+    const bool gen = n_kv >= C.gen_least, pp = C.pp && n_kv >= C.pp_least;
+    return dst->src[0]->ne[1] == 1 ? gen || pp : pp;
 }
 
 // the op has a form HIA takes; lengths: its length as well (else only the form, for ha_measure)
@@ -730,12 +842,15 @@ static bool ha_shape_ok(const ggml_tensor * dst, bool lengths) {
         dst->src[5] || ggml_get_op_params_i32(dst, 5) != 0 || ggml_get_op_params_i32(dst, 6) > HA_NEAR_MAX) {
         return false;
     }
+    // a mask with values (ALiBi), a soft cap of the scores, and a mask that leaves out cells are not read here
+    if (ggml_get_op_params_f32(dst, 1) != 0.0f || ggml_get_op_params_f32(dst, 2) != 0.0f || ggml_get_op_params_i32(dst, 4) != 0) return false;
     if (lengths && (n_kv % 256 != 0 || n_kv < 3 * HA_CHUNK + 256 || !ha_ebias_ok(dst, n_q))) return false;
     return n_head / H >= 3 && n_head / H <= 8;
 }
 
 bool ggml_cuda_hiattn_takes(const ggml_tensor * dst) {
-    if (dst->src[0]->ne[1] == 1 ? !ggml_cuda_hiattn_applies(dst->src[1]->ne[1]) : !ggml_cuda_hiattn_prompt_applies(dst->src[1]->ne[1])) {
+    const auto lock = ggml_cuda_hiattn_lock();
+    if (dst->src[0]->ne[1] == 1 ? !ggml_cuda_hiattn_applies(dst->src[1]) : !ggml_cuda_hiattn_prompt_applies(dst->src[1])) {
         return false;
     }
     if (!ha_shape_ok(dst, true)) return false;
@@ -765,8 +880,8 @@ static bool ha_by_heads(ggml_backend_cuda_context & ctx, ggml_tensor * dst, int 
 // ---------------------------------------------------------------- the switch points
 // HIATTN_MIN and HIATTN_PP_MIN, when they are not given: one layer like the op `like` (its heads, its cache types) is timed
 // on random cells at two lengths, with full attention and with HIA (for each group of layers, then averaged). Both times
-// are lines in the length; HIA takes over where they cross. About a second, once per process; it varies when another
-// program uses the GPU.
+// are lines in the length; HIA takes over where they cross. About a second, once per model and process; it varies when
+// another program uses the GPU.
 static __device__ __forceinline__ unsigned ha_hash(unsigned long long x) {
     x ^= x >> 33; x *= 0xff51afd7ed558ccdULL; x ^= x >> 33; x *= 0xc4ceb9fe1a85ec53ULL; x ^= x >> 33;
     return (unsigned) x;
@@ -838,7 +953,7 @@ static void ha_measure(ggml_backend_cuda_context & ctx, const ggml_tensor * like
         (void) cudaGetLastError();
         for (void * x : p) cudaFree(x);
         fprintf(stderr, "hiattn: no memory to measure where HIA gets faster for %s, it is used from %lld cells\n", what,
-                prompt ? ha_pp_min() : ha_min_cells());
+                prompt ? ha_now->pp_from : ha_now->gen_from);
         return;
     }
     const bool kq8 = k0->type == GGML_TYPE_Q8_0, vq8 = v0->type == GGML_TYPE_Q8_0;
@@ -878,7 +993,7 @@ static void ha_measure(ggml_backend_cuda_context & ctx, const ggml_tensor * like
         dst.src[3] = &mask;
         full[i] = ha_clock(st, [&] { ggml_tensor o = out; ha_flash(ctx, like, &q, &k, &v, &mask, &o, like->src[4]); }, 5);
         for (int layer : layers) {
-            if (layer >= 0) ggml_cuda_hiattn_layer(&k, layer, depth.layers);
+            if (layer >= 0) ha_depths()[&kb] = {layer, depth.layers, ha_now};
             indexed[i] += ha_clock(st, [&] {
                 // a prompt builds the summaries of its own chunks each time (a token does so once in a chunk, which is little)
                 const auto at = ha_layers().find(p[0]);
@@ -905,7 +1020,7 @@ static void ha_measure(ggml_backend_cuda_context & ctx, const ggml_tensor * like
     S.n_kv = 0;
     for (void * x : p) cudaFree(x);
     if (!ok) {
-        fprintf(stderr, "hiattn: could not measure where HIA gets faster for %s, it is used from %lld cells\n", what, prompt ? ha_pp_min() : ha_min_cells());
+        fprintf(stderr, "hiattn: could not measure where HIA gets faster for %s, it is used from %lld cells\n", what, prompt ? ha_now->pp_from : ha_now->gen_from);
         return;
     }
 
@@ -913,8 +1028,10 @@ static void ha_measure(ggml_backend_cuda_context & ctx, const ggml_tensor * like
     const double bf = (full[1] - full[0]) / (lens[1] - lens[0]), bi = (indexed[1] - indexed[0]) / (lens[1] - lens[0]);
     const double af = full[0] - bf * lens[0], ai = indexed[0] - bi * lens[0];
     long long from = LLONG_MAX / 2;
-    if (bf > bi) from = std::max(4096LL, ((long long) std::ceil((ai - af) / (bf - bi)) + 255) / 256 * 256);
-    (prompt ? ha_pp_from : ha_gen_from) = from;
+    if (bf > bi) from = std::max((long long) HA_LEAST, ((long long) std::ceil((ai - af) / (bf - bi)) + 255) / 256 * 256);
+    (prompt ? ha_now->pp_from : ha_now->gen_from) = from;
+    long long & least = prompt ? ha_now->pp_least : ha_now->gen_least;
+    least = std::min(least, from);
     fprintf(stderr, "hiattn: %s on this GPU, one layer: full attention %.3f and %.3f ms, HIA %.3f and %.3f ms at %lld and %lld cells: ",
             what, full[0], full[1], indexed[0], indexed[1], lens[0], lens[1]);
     if (bf > bi) fprintf(stderr, "HIA from %lld cells\n", from);
@@ -922,7 +1039,9 @@ static void ha_measure(ggml_backend_cuda_context & ctx, const ggml_tensor * like
 }
 
 bool ggml_cuda_hiattn(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const auto lock = ggml_cuda_hiattn_lock();
     if (!ggml_cuda_hiattn_takes(dst)) return false;
+    ha_use(ha_config_of(dst->src[1]));
     const int n_q = dst->src[0]->ne[1], n_head = dst->src[0]->ne[2], H = dst->src[1]->ne[2];
     ggml_cuda_set_device(ctx.device);
     const bool done = ha_by_heads(ctx, dst, n_q, n_head / H);

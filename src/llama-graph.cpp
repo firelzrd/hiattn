@@ -3285,6 +3285,10 @@ ggml_tensor * llm_graph_context::build_attn_mha(
             // the sliding-window layers carry the near keys: an approximation must not change them here either
             ggml_flash_attn_ext_set_near(cur, static_cast<int32_t>(hparams.n_swa));
         }
+        if (cparams.embeddings || !cparams.causal_attn) {
+            // embeddings are computed exactly
+            ggml_flash_attn_ext_set_near(cur, INT32_MAX);
+        }
         ggml_prec_set_acc(cur, GGML_PREC_F32);
 
         if (v_mla) {

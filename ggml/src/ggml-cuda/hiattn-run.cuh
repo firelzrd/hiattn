@@ -4,7 +4,7 @@ static bool ha_prompt(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * q = dst->src[0], * k = dst->src[1], * v = dst->src[2], * mask = dst->src[3];
     const int n = q->ne[1], H = k->ne[2];
     const long long n_kv = k->ne[1];
-    if (!ggml_cuda_hiattn_prompt_applies(n_kv) || q->ne[3] != 1 || mask->ne[2] != 1 || mask->ne[3] != 1 ||
+    if (!ggml_cuda_hiattn_prompt_applies(k) || q->ne[3] != 1 || mask->ne[2] != 1 || mask->ne[3] != 1 ||
         !ggml_is_contiguous(dst) || mask->ne[1] < n) {
         return false;
     }
@@ -17,17 +17,17 @@ static bool ha_prompt(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ha_space & S = ha_space_for(ctx.device, H, L.capacity);
     static bool told = false;
     if (!told && !ha_measuring) {
-        fprintf(stderr, "hiattn: prompts indexed from %lld cells\n", ha_pp_min());
+        fprintf(stderr, "hiattn: prompts indexed from %lld cells\n", ha_now->pp_min());
         told = true;
     }
 
     // the cells the first and the last query see, once per ubatch (at its first, lowest layer): the queries must be
     // consecutive cells of one sequence
-    struct ha_seen { int layer = 1 << 30; const void * mask = nullptr; long long n_kv = 0; int n = 0, ends[2] = {0, 0}; };
+    struct ha_seen { int layer = 1 << 30, turn = -1; const void * mask = nullptr; long long n_kv = 0; int n = 0, ends[2] = {0, 0}; };
     static std::map<int, ha_seen> seen;
     ha_seen & E = seen[ctx.device];
     const int at_layer = ha_layer_of(k);
-    if (at_layer < 0 || at_layer <= E.layer || mask->data != E.mask || n_kv != E.n_kv || n != E.n) {
+    if (at_layer < 0 || at_layer <= E.layer || E.turn != ha_turns || mask->data != E.mask || n_kv != E.n_kv || n != E.n) {
         CUDA_CHECK(cudaMemsetAsync(S.end, 0, 2 * sizeof(int), st));
         for (int e = 0; e < 2; e++)
             ha_end<<<ha_blocks(n_kv, HA_BLOCK), HA_BLOCK, 0, st>>>((const half *)((const char *) mask->data + (e ? n - 1 : 0) * mask->nb[1]),
@@ -35,6 +35,7 @@ static bool ha_prompt(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         CUDA_CHECK(cudaMemcpyAsync(E.ends, S.end, sizeof(E.ends), cudaMemcpyDeviceToHost, st));
         CUDA_CHECK(cudaStreamSynchronize(st));
         E.mask = mask->data;
+        E.turn = ha_turns;
         E.n_kv = n_kv;
         E.n = n;
     }
@@ -76,7 +77,7 @@ static bool ha_prompt(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         float * out = (float *) dst->data + (long long) t0 * dst->nb[2] / sizeof(float);
         ha_lay B;
         ha_layout(end, older > 0 ? ha_levels_used(L, older) : 1, kread, ha_one_rest(), near > 0 ? near + HA_CHUNK : 0, ha_open_of(group), B);
-        if (end < ha_pp_min() || older <= 0 || B.older <= 0) {
+        if (end < ha_now->pp_min() || older <= 0 || B.older <= 0) {
             // full attention for this piece
             ha_restore(k->data, st);
             ha_unfold_from(k->data, 0, st);
@@ -180,7 +181,7 @@ static bool ha_prompt(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 
 
 static bool ha_token(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-    const long long min_cells = ha_min_cells();
+    const long long min_cells = ha_now->gen_min();
     const ggml_tensor * q = dst->src[0], * k = dst->src[1], * v = dst->src[2], * mask = dst->src[3];
     float scale;
     memcpy(&scale, (const float *) dst->op_params, sizeof(float));

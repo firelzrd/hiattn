@@ -4,7 +4,7 @@
 
 This is [llama.cpp](https://github.com/ggml-org/llama.cpp) with HIA added to its CUDA backend, which is also its HIP backend for AMD GPUs. HIA makes long contexts faster with no training and no conversion of the model: it reads exactly only the cells of the KV cache that matter for the token and lets summaries stand in for the rest. On NVIDIA GPUs it can also move older cells to RAM, so a context of a million tokens fits on one 24 GB GPU.
 
-It works for models with full-attention layers, 128 dimensions per head and 3 to 8 query heads per key head, without code per model, and is off by default. Everything else is llama.cpp as it was; its README is [README-llama.cpp.md](README-llama.cpp.md). The versions for QEngine, vLLM and Gufo are on [other branches](https://github.com/firelzrd/hiattn).
+It works for models with full-attention layers, 128 dimensions per head and 3 to 8 query heads per key head, without code per model, and is on by default for all of them: replies in long contexts are then close to those of full attention, not identical. `HIATTN=0` turns it off. Everything else is llama.cpp as it was; its README is [README-llama.cpp.md](README-llama.cpp.md). The versions for QEngine, vLLM and Gufo are on [other branches](https://github.com/firelzrd/hiattn).
 
 ## Quick start
 
@@ -24,23 +24,24 @@ cmake --build build -j --target llama-server llama-hiattn-eval
 Then, for example with Qwen2.5-7B-Instruct-1M:
 
 ```sh
-HIATTN=1 HIATTN_PP=1 HIATTN_REST=2 HIATTN_PLANES=1 \
-HIATTN_READ_GROUPS=6144,1216,512,512 HIATTN_ALIKE=6 HIATTN_SUBS=32 \
-  build/bin/llama-server -m Qwen2.5-7B-Instruct-1M-IQ4_NL.gguf -c 262144 -fa on -ctk q8_0 -ctv q8_0 -np 1
+build/bin/llama-server -m Qwen2.5-7B-Instruct-1M-IQ4_NL.gguf -c 262144 -fa on -ctk q8_0 -ctv q8_0 -np 1
 ```
 
-Settings are environment variables. The ones measured:
+HIA is on without any setting. The log says so in one line, or says which requirement is not met. The settings are chosen from the model:
 
-| Model | Settings |
+| Model | Settings chosen |
 |---|---|
 | Qwen2.5-7B-Instruct-1M, Qwen2.5-14B-Instruct-1M | `HIATTN=1 HIATTN_PP=1 HIATTN_REST=2 HIATTN_READ_GROUPS=6144,1216,512,512 HIATTN_ALIKE=6 HIATTN_SUBS=32` |
 | Nanbeige4.3-3B | `HIATTN=1 HIATTN_PP=1 HIATTN_REST=2 HIATTN_READ=256 HIATTN_ALIKE=6 HIATTN_SUBS=32` |
 | Inkling-2-Mini | `HIATTN=1 HIATTN_PP=1 HIATTN_REST=2 HIATTN_READ=1216` |
 | Qwen4 (sparse attention of its own) | `HIATTN_OFFLOAD=1 HIATTN_POOL=1024`, without `HIATTN` |
+| Every other model that meets the [requirements](docs/hiattn.md#requirements) | `HIATTN=1 HIATTN_PP=1 HIATTN_REST=2 HIATTN_READ_GROUPS=6144,2432,2432,2432 HIATTN_PP_READ=4096 HIATTN_ALIKE=6 HIATTN_SUBS=32` |
 
-- `-np 1`: in llama.cpp HIA needs one text in the cache. With several server slots it is not used (the versions for QEngine, vLLM and Gufo serve several).
+- An environment variable that you set wins over the chosen one, and `HIATTN=0` gives exactly the output of llama.cpp without HIA.
+- The last row has not been tested with your model. It reads more than any tested model needs, to be careful.
+- `-np 1`: in llama.cpp HIA needs one text in the cache, so `llama-server` here has 1 slot by default where HIA can be used, and requests that come at the same time wait. With several slots (`-np 4`) it is not used (the versions for QEngine, vLLM and Gufo serve several).
 - `HIATTN_PLANES=1` moves older cells to RAM when VRAM runs short. Without it the whole cache has to fit in VRAM. Not on AMD GPUs, where the cache always stays in VRAM.
-- The settings for other models, all options, the requirements and the limits are in [docs/hiattn.md](docs/hiattn.md).
+- All options, the requirements and the limits are in [docs/hiattn.md](docs/hiattn.md).
 
 ## Results
 

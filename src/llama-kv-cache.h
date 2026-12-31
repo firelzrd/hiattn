@@ -118,7 +118,7 @@ public:
         // lightning indexer keys are rotated with the indexer RoPE parameters
                        bool   is_indexer = false);
 
-    ~llama_kv_cache() = default;
+    ~llama_kv_cache();
 
     //
     // llama_memory_i
@@ -368,6 +368,10 @@ private:
 
     // per stream: a cell was written before one of an earlier position. Holds until all cells are written anew
     std::vector<bool> v_mixed;
+
+    // HIA can read this cache (llama-hiattn.h), and the keys that the backend was told of
+    bool hia = false;
+    std::vector<const ggml_tensor *> told_layers;
 
     // TODO: temporary until we refactor to be able to share the same cells between 2 kv caches [TAG_KV_CACHE_SHARE_CELLS]
     llama_kv_cache * other;

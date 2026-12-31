@@ -3,6 +3,7 @@
 #include "ggml.h"
 #include "llama-arch.h"
 #include "llama-graph.h"
+#include "llama-hiattn.h"
 #include "llama-impl.h"
 #include "llama-batch.h"
 #include "llama-io.h"
@@ -646,6 +647,10 @@ llama_context::llama_context(
             if (ggml_is_quantized(params.type_v)) {
                 throw std::runtime_error("quantized V cache was requested, but this requires Flash Attention");
             }
+        }
+
+        if (memory && !model.no_alloc()) {
+            llama_hiattn_report(model, cparams, params.type_k, params.type_v);
         }
     }
 
