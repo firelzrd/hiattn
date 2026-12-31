@@ -165,6 +165,7 @@ if [ "$HIA" != "0" ]; then
     -v "$D/overlay/hia/hia.py":"$V/v1/attention/ops/hia.py":ro
     -v "$D/overlay/hia/hia_gen.py":"$V/v1/attention/ops/hia_gen.py":ro
     -v "$D/overlay/hia/hia_ram.py":"$V/v1/core/hia_ram.py":ro
+    -v "$D/overlay/hia/hia_rules.py":"$V/v1/core/hia_rules.py":ro
     -v "$D/overlay/hia/triton_attn.py":"$V/v1/attention/backends/triton_attn.py":ro
     -v "$D/overlay/hia/model_runner.py":"$V/v1/worker/gpu/model_runner.py":ro
     -v "$D/cache/hia":/hialib:ro -e VLLM_GATTN_LIB=/hialib/libgattn.so

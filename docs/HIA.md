@@ -92,6 +92,36 @@ blocks, once the VRAM is used up except for `HIA_RAM_KEEP` blocks; the other lay
 - Full attention can read this memory too, but it reads all of it in every step: 402 ms per step at 119k tokens with all
   cells of these layers in RAM, against 36 ms in VRAM.
 
+### Going back in a conversation: another reply, a changed message
+
+Thirty-nine of the layers and the drafter only have the last 2,048 tokens. When a conversation goes on, these windows move on with it, and what
+the global layers still have is of no use without them: whoever then changed a long first message had the whole text read again, and so, when memory was
+short, had others who went back. So the windows are kept at some earlier places, too, in RAM as soon as a reply is done:
+
+- at the ends of prompts, where nearly everyone goes back to: the last four, and before them so many that going back costs at most half the
+  distance from there to the end again (base 1.5, `ENDS`);
+- inside a long prompt 448, 896, 1,792, ... tokens before its end (base 2, `INNER`), for those who change the end of a long first message.
+
+One place takes 47 to 57 blocks of 1.6 MiB per GPU at the end of a prompt (15 for the 39 layers, 32 for the drafter, whose cells are larger) and
+15 inside one; neighbours share them. All places together get at most a quarter of the memory (`SHARE`); above that, those go first whose loss costs
+least, as if the bases grew.
+
+When memory is short they are given up before a conversation is, those of the conversations left longest ago first. What may take a place in RAM is
+decided in one file without any code of the server, `overlay/hia/hia_rules.py`: a place to go back to never costs a conversation, and nothing moves
+early if the next step needs the VRAM. `tests/test_rules_cpu.py` goes through every state, `tests/test_back_cpu.py` plays conversations in which
+someone goes back. All this is part of `HIA_RAM`; without it, vLLM keeps what the VRAM still holds.
+
+Measured with Q8, `UTIL=0.92 IMAGES=0`, conversations of 61k tokens after seven turns, each way in all conversations in turn: time of a reply.
+
+| | 3 conversations, `HIA_RAM=9` | 8, `HIA_RAM=3` | without such places |
+|---|---|---|---|
+| goes on, another reply | 0.7 to 1.9 s | 0.8 to 3.7 s | the same |
+| 2, 3 or 4 messages back | 0.8 to 1.8 s | 0.9 to 2.4 s | the same |
+| long first message changed about 500 tokens before its end | 1.5 to 2.1 s | 2.1 to 4.1 s | 24.6 to 25.0 s |
+| the same, about 2,000 tokens before its end | 1.8 to 2.9 s | 1.8 to 5.2 s | 24.0 to 24.6 s |
+
+What the memory cannot hold is still read again: in the simulation with `HIA_RAM=3`, ten conversations of 61k that go back one after the other.
+
 ## Results
 
 Two RTX 3090s with NVLink, speculative decoding, measured. "Full" is `HIA=full`: the stock int8 kernel is much slower for

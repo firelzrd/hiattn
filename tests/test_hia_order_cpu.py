@@ -11,7 +11,8 @@ from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup, KVCacheTensor, KVQuantMode
 from vllm.v1.request import Request
 from vllm.utils.hashing import sha256
-B, CHUNK = 448, 8192; U.init_none_hash(sha256); hasher = U.get_request_block_hasher(B, sha256); first = C.KVCacheCoordinator.__init__
+# B: tokens in a block; D: in one of the drafter, whose cells are larger, and in a hash
+B, D, CHUNK = 448, 64, 8192; U.init_none_hash(sha256); hasher = U.get_request_block_hasher(D, sha256); first = C.KVCacheCoordinator.__init__
 H_pop = H.Queue.popleft_n
 def old_pop(self, n):                                      # before: VRAM first, whatever it held
     v, r = self.parts
@@ -24,27 +25,30 @@ def manager(fixed):
         if fixed: H.order(self)
         if fixed == 2: H.units(self)
     C.KVCacheCoordinator.__init__ = init; H.Queue.popleft_n = H_pop if fixed else old_pop
-    spec = lambda mode: AttentionSpec(block_size=B, num_kv_heads=1, head_size=128, dtype=torch.int8, kv_quant_mode=mode); int8 = KVQuantMode.INT8_PER_TOKEN_HEAD
+    spec = lambda mode: AttentionSpec(block_size=D if mode is KVQuantMode.NONE else B, num_kv_heads=1, head_size=128, dtype=torch.int8, kv_quant_mode=mode); int8 = KVQuantMode.INT8_PER_TOKEN_HEAD
     window = M.ManagerConfig(M.SlidingWindowManager, M.SlidingWindowManager.Params(sliding_window=2048)); draft = M.ManagerConfig(M.DFlashSlidingWindowManager, M.DFlashSlidingWindowManager.Params(sliding_window=2048, num_speculative_tokens=15, max_in_flight_steps=2, num_lookahead_tokens=15))
     kinds = [window] * 3 + [M.ManagerConfig(M.FullAttentionManager, M.FullAttentionManager.Params()), draft]
-    groups = [KVCacheGroup({"%d.%d" % (g, i): spec(int8 if g < 4 else KVQuantMode.NONE) for i in range(13 if g < 4 else 5)}, c, B) for g, c in enumerate(kinds)]
-    return KVCacheManager(KVCacheConfig(3234, [KVCacheTensor(3234 * 13 * 131072, ["x%d" % i for i in range(13)], 131072 * 3234, 131072)], groups, prefix_cache_retention_interval=0), 524288, B, B, max_in_flight_tokens=2 * CHUNK)
+    groups = [KVCacheGroup({"%d.%d" % (g, i): spec(int8 if g < 4 else KVQuantMode.NONE) for i in range(13 if g < 4 else 5)}, c, B if g < 4 else D) for g, c in enumerate(kinds)]
+    return KVCacheManager(KVCacheConfig(3234, [KVCacheTensor(3234 * 13 * 131072, ["x%d" % i for i in range(13)], 131072 * 3234, 131072)], groups, prefix_cache_retention_interval=0), 524288, B, D, max_in_flight_tokens=2 * CHUNK)
 def tend(m):
     """What the scheduler does before a step: blocks move to RAM when little VRAM is unused."""
     q = m.block_pool.free_block_queue
-    if hasattr(q, "park") and q.parts[0].num_free_blocks - q.kept < H.PARK: q.park()
+    if hasattr(q, "park"): H.before(q, True)
 def copies(m):
     """And after it has given out blocks: all copies of the step run at once, in no order, and then their blocks are free again."""
     q = m.block_pool.free_block_queue; pairs, held = m.take_kv_cache_block_copies(); more = q.copies(pairs) if hasattr(q, "copies") else []; pairs = pairs + [KVCacheBlockCopy(a.block_id, b.block_id) for a, b in more]; held = held + [b for _, b in more]; assert all((a < q.vram) != (b < q.vram) for a, b in pairs) and len({b for _, b in pairs}) == len(pairs) and not {a for a, _ in pairs} & {b for _, b in pairs}; m.block_pool.free_blocks(held); return sum(b >= q.vram for _, b in pairs)
-count = moved = stuck = behind = 0                         # behind: tokens of steps still under way; their windows are not free yet
+count = moved = stuck = behind = waited = 0                         # behind: tokens of steps still under way; their windows are not free yet
 def turn(m, tokens, answer):
     """One request: prompt in chunks, then steps of 4 tokens with 15 drafts. How many tokens of the prompt were found in the cache?"""
-    global count, moved, stuck
+    global count, moved, stuck, waited
     count += 1; r = Request("r%d" % count, list(tokens), SamplingParams(max_tokens=answer + 64), None, block_hasher=hasher)
     blocks, hit, r.shared_prefix_boundary = m.get_computed_blocks(r); at = hit
     while at < len(tokens):
         tend(m); n = min(CHUNK, len(tokens) - at); new = at == hit; r.num_in_flight_tokens = min(behind, at - hit)
-        assert m.allocate_slots(r, n, hit if new else 0, blocks if new else None, num_lookahead_tokens=15) is not None, "no room"
+        for wait in range(4):                               # as the scheduler does: a request that gets no blocks is asked again in the next step
+            if H.ask(m.block_pool.free_block_queue, r, lambda: m.allocate_slots(r, n, hit if new else 0, blocks if new else None, num_lookahead_tokens=15)) is not None: break
+            assert wait < 3, "no room"
+            waited += 1; copies(m); tend(m)
         moved += copies(m); at += n; r.num_computed_tokens = at
     r.num_in_flight_tokens = 0
     stuck = sum(not b.is_null and b.block_id >= 1344 for j, x in enumerate(m.coordinator.single_type_managers) if j != 3 for b in x.req_to_blocks[r.request_id])      # blocks of windows in RAM: every step reads them
@@ -91,7 +95,7 @@ for fixed in (1, 2) if "7" in PART else ():
             for i in range(3): hit, out = turn(m, agents[i], 200); agents[i] = out + text(1800)
         n = len(parent); parent = parent + text(700); hit, out = turn(m, parent, 300); waits[fixed].append(n - hit); assert not stuck, "%d blocks of the windows are read from RAM" % stuck
     whole(m); print("a conversation of 114k after 60 turns of agents, tokens read again:", waits[fixed], "%d blocks moved to RAM" % moved, "now" if fixed == 2 else "before")
-# new prompts take the VRAM in steps of 95 blocks, and what is moved ahead is free only two steps later: seen on a server with its RAM empty
+# new prompts take the VRAM in steps of 204 blocks, and what is moved ahead is free only two steps later: seen on a server with its RAM empty
 if "8" in PART:
     random.seed(4); m = manager(2); used = m.block_pool.get_new_blocks(144); first_one = text(70000); turn(m, first_one, 40); free = m.block_pool.free_block_queue
     while free.parts[0].num_free_blocks - free.kept > 150: turn(m, text(900), 40)      # so little unused VRAM that moving ahead begins too late
@@ -104,7 +108,7 @@ if "8" in PART:
         s = text(24400)
         for _ in range(10): s += text(1500); turn(m, s, 40)
     copies = done; [m.block_pool.free_blocks(x) for x in late]; hit, _ = turn(m, first_one + text(600), 40); m.block_pool.free_blocks(used); whole(m)
-    print("a conversation of 70k after 40 turns of four others, tokens read again:", 70000 - hit); assert 70000 - hit < 2 * B
+    print("a conversation of 70k after 40 turns of four others, tokens read again:", 70000 - hit, "steps waited:", waited); assert 70000 - hit < 2 * B
 # what a block held is copied before the runner clears the block for its next owner, other copies after it
 if "9" in PART:
     from types import SimpleNamespace as N

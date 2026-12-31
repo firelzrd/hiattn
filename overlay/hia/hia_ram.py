@@ -2,7 +2,7 @@
 # by host memory, mapped into the same address range, so that the kernels read them where they are. Only the layers with global
 # attention get these blocks, when the VRAM is used up except for KEEP blocks: the other layers read all of their cells in every step.
 # install() is called by the plugin glimmer_q4 in every process of vLLM and changes a few of its functions.
-import ctypes, os
+import ctypes, itertools, math, os
 RAM = int(float(os.environ.get("VLLM_HIA_RAM", "0")) * 2**30)
 KEEP = int(os.environ.get("VLLM_HIA_RAM_KEEP", "320"))      # blocks of VRAM that layers with global attention leave to the others; a very large number: all of their cells are in RAM
 LEAST = KEEP * 2 // 5                                     # the same for requests that read all of their cells in every step. With nothing left, the next step of any request had no room for its windows
@@ -26,6 +26,7 @@ class Queue:
     def of(self, b): return self.parts[b.block_id >= self.vram]
     @property
     def num_free_blocks(self): return sum(p.num_free_blocks for p in self.parts)
+    def unused(self, ram): return self.parts[1].num_free_blocks - (len(self.when) - self.kept) if ram else self.parts[0].num_free_blocks - self.kept      # blocks that hold nothing
     def popleft_n(self, n):
         v, r = self.parts
         if not self.wide:
@@ -113,23 +114,51 @@ def order(co):
             try: return f(request, *a, **k)
             finally: ends.pop(request.request_id, None)
         return g
+    step = co.scheduler_block_size                          # a conversation can be taken up again after so many tokens or a multiple; blocks of the drafter have fewer
+    def places(m, f):                                       # windows get a hash only before places that vLLM is told of
+        def g(request, n, *a, replay_boundaries=(), **k): return f(request, n, *a, replay_boundaries=[*replay_boundaries, *rungs(request.num_prompt_tokens, step)[: 1 if hasattr(m, "tail_tokens") else None]], **k)
+        return g
     def remove(m, f):
-        size = m.block_size; need = -(-m.num_retained_tokens // size) + 1
+        size = m.block_size; need = -(-m.num_retained_tokens // size) + step // size
         def g(request_id, first, last):
             blocks = m.req_to_blocks.get(request_id, ()); last = min(last, len(blocks))
             if last <= first or blocks[last - 1].is_null: return f(request_id, first, last)
-            keep = [(n // size - need, n // size + 1) for n in ends.get(request_id, ()) if n]
+            keep = [(n // size - need, n // size + 1) for n in ends.get(request_id, ()) if n] + [(n // size - need, n // size + 1) for n in rungs(ends.get(request_id, (0, 0, 0))[2], step)[: 1 if hasattr(m, "tail_tokens") else None]]
             q.passed = {blocks[i].block_id for i in range(first, last) if not blocks[i].is_null and not any(a <= i < b for a, b in keep)}
             try: return f(request_id, first, last)
             finally: q.passed = frozenset()
         return g
     co.allocate_new_computed_blocks = hit(co.allocate_new_computed_blocks); co.cache_blocks = cache(co.cache_blocks); co.remove_skipped_blocks = skip(co.remove_skipped_blocks); co.free = free(co.free); co.pop_blocks_for_free = free(co.pop_blocks_for_free)
     for m in co.single_type_managers:
-        if hasattr(m, "num_retained_tokens"): m._remove_blocks_in_range = remove(m, m._remove_blocks_in_range)
+        if hasattr(m, "num_retained_tokens"): m._remove_blocks_in_range = remove(m, m._remove_blocks_in_range); m.cache_blocks = places(m, m.cache_blocks)
+        if hasattr(m, "tail_tokens"): m.tail_tokens += step      # the drafter keeps only its window before the end of a step: and one block of the others more, as its last words may be changed
+# Places to go back to: windows that are kept, so that a reply can be made anew, or an earlier message changed, without reading the whole text again. Whoever goes back d
+# tokens reads at most about (base - 1) * d + SLACK blocks more than what comes after the change. Chosen by calculation for conversations of 90k to 1M tokens: finer bases
+# need more memory for little time. The end of a prompt costs 47 to 57 blocks, 32 or more of them the drafter's, a place inside one 15.
+ENDS, INNER = 1.5, 2                                      # base for the ends of prompts, where nearly everyone goes back to, and for places inside long ones
+HOLD, SLACK = 4, 4                                        # the last ends of a conversation, always kept; blocks
+SHARE, MOST = 0.25, 5                                     # of all blocks, the most that these places hold; how many times more is read again before old text is pruned instead
+def rungs(prompt, size):
+    """Where a prompt can be found again, in tokens, besides its end: 1, 2, 4, 8 ... blocks before it."""
+    e = prompt // size; k, out = 1, []
+    while e - k > 8: out.append((e - k) * size); k = max(int(k * INNER), k + 1)
+    return out
+def spare(ends, inner, end, size, hold=HOLD):
+    """What the places of a conversation of `end` tokens are worth, without those that are always kept: (what is read again without one, by someone who goes back to just
+    before the next, by the distance and by what the base allows; place), the least first. One place per power of the base, by distance, would leave gaps when places grow older."""
+    ends = sorted(set(ends)); out = []; every = sorted({*ends, *inner}); inner = set(inner) - set(ends)
+    for p, base, ok in (ends, ENDS, set(ends[:len(ends) - hold] if len(ends) > hold else ())), (every, INNER, inner):
+        out += [((p[i + 1] - (p[i - 1] if i else 0) - SLACK * size) / max(abs(end - p[i + 1]), 1) / (base - 1), x) for i, x in enumerate(p[:-1]) if x in ok]
+    return sorted(out)
+def thin(ends, inner, end, size):
+    """Those of them that are kept."""
+    ends, inner = set(ends), set(inner)
+    while (x := spare(ends, inner, end, size)) and x[0][0] <= 1: ends.discard(x[0][1]); inner.discard(x[0][1])
+    return ends | inner
 class Unit:
     """The blocks that a finished request left in the prefix cache, with their hashes, and the end of its prompt."""
-    __slots__ = ("blocks", "end", "when", "rid", "shared")
-    def __init__(self, end, when, rid, shared=False): self.blocks, self.end, self.when, self.rid, self.shared = {}, end, when, rid, shared
+    __slots__ = ("blocks", "end", "when", "rid", "shared", "talk", "mark")
+    def __init__(self, end, when, rid, shared=False, talk=0, mark=False): self.blocks, self.end, self.when, self.rid, self.shared, self.talk, self.mark = {}, end, when, rid, shared, talk, mark
 def units(co):
     """A conversation goes on from one place only, and needs all layers there: without its windows, 20 blocks, its global layers are worth
     nothing, and the other way round. So what a request leaves is one unit. When the conversation goes on, what is left of its last unit
@@ -137,9 +166,12 @@ def units(co):
     goes too. And a block that others need in VRAM is not lost: what it holds moves to RAM.
     Among whole conversations the one left longest ago goes first: seconds to read it again per block are the same for all."""
     from vllm.v1.core.kv_cache_utils import get_group_id
+    try: from vllm.v1.core import hia_rules
+    except ImportError: import hia_rules
     pool, q, ms = co.block_pool, co.block_pool.free_block_queue, co.single_type_managers; size = ms[0].block_size; owner, slid, fresh, home, lost = {}, {}, {}, set(), []
     narrow = {i for i, g in enumerate(co.kv_cache_config.kv_cache_groups) if not is_wide(g)}
-    co.hia_units = count = dict(replaced=0, killed=0, parked=0, back=0)
+    co.hia_units = count = dict(replaced=0, killed=0, parked=0, back=0, marks=0)
+    talks, runs, number = {}, {}, itertools.count(1)       # by request: the number of its conversation; running requests
     def drop(u):
         for i, (b, h) in u.blocks.items():
             if owner.get(i) is not u: continue
@@ -158,30 +190,113 @@ def units(co):
         def g(*a, **k):
             r = f(*a, **k); rid = k.get("request_id") or a[0]; n = k.get("num_local_computed_tokens") or 0; seen = set(); last = set()
             for m in ms:                                      # who left the last blocks found? The first ones may be from others with the same beginning
-                b = m.req_to_blocks.get(rid, ())[n // size - 1:n // size] if n else (); last |= {owner[x.block_id].rid for x in b if x.block_id in owner}
+                b = m.req_to_blocks.get(rid, ())[n // m.block_size - 1:n // m.block_size] if n else (); last |= {owner[x.block_id].rid for x in b if x.block_id in owner}
             for m in ms:
                 for b in m.req_to_blocks.get(rid, ()):
                     u = None if b.is_null else owner.get(b.block_id)
                     if u is not None and not u.shared: seen.add(u); del owner[b.block_id]; u.blocks.pop(b.block_id, None)
+            rest[rid] = [u for u in seen if u.mark]          # it reads some blocks of these places; free() puts them together with the others again
             on = [u for u in seen if u.rid in last and n + 2 * size > u.end]      # the same conversation goes on
-            fresh[rid] = not on
-            for u in on: count["replaced"] += 1; drop(u)
+            fresh[rid] = all(u.mark for u in on); talks[rid] = on[0].talk if on else next(number)
+            for u in on:
+                if u.mark: continue                         # below
+                count["replaced"] += 1; e = u.end // size; old = [b for b, h in u.blocks.values() if place.get(b.block_id, (0, 0))[1] == h and e - WIDTH - 1 <= place[b.block_id][0] < e and b.block_hash == h]
+                if old: own(w := Unit(u.end, u.when, u.rid, False, u.talk, 2), old); marks.append(w); best.clear(); fresh_marks.append(w)      # someone may still go back to where it began
+                drop(u)
             return r
         return g
+    def where(m, i): return ((i + 1) * m.block_size - 1) // size      # places in the text are counted in blocks of the target
     def slide(m, f):
         def g(rid, a, z):
-            blocks = m.req_to_blocks.get(rid, ()); x = [b for b in blocks[a:min(z, len(blocks))] if not b.is_null and b.block_hash is not None]; r = f(rid, a, z)
-            if x: slid.setdefault(rid, []).extend(x)
+            blocks = m.req_to_blocks.get(rid, ()); x = [(where(m, i), b) for i, b in enumerate(blocks[a:min(z, len(blocks))], a) if not b.is_null and b.block_hash is not None]; r = f(rid, a, z)
+            place.update((b.block_id, (i, b.block_hash)) for i, b in x)      # where in the text
+            t = runs.get(rid); at = [n // size for n in rungs(t.num_prompt_tokens, size)] if t is not None and rid in talks and not hasattr(m, "tail_tokens") else []
+            last = [n // size for n in (t.num_prompt_tokens, getattr(t, "shared_prefix_boundary", 0) or 0)] if at else []
+            for i, b in x:
+                e = min((e for e in at if e - WIDTH <= i < e), default=None)
+                if e is None or b.ref_cnt or b.block_id in owner or any(n - WIDTH - 1 <= i < n for n in last): slid.setdefault(rid, []).append((i, b)); continue
+                if (rid, e) not in new_places or new_places[rid, e] not in marks: new_places[rid, e] = u = Unit(e * size, q.now, rid, False, talks[rid], 1); marks.append(u)
+                u = new_places[rid, e]; own(u, [b]); reach[u.talk] = t.num_prompt_tokens; best.clear()
+                if u not in fresh_marks: fresh_marks.append(u)
             return r
         return g
-    def free(f):
+    plain_windows = {i for i in narrow if not hasattr(ms[i], "tail_tokens")}; WIDTH = max((-(-ms[i].num_retained_tokens // size) for i in plain_windows), default=0)      # the drafter needs its own only near the end of a prompt. The end of a prompt keeps one block more: its last words may be changed
+    marks, fresh_marks, place, rest, reach, stops, new_places = [], [], {}, {}, {}, {}, {}                                              # units of windows alone, the oldest first: places where a conversation can be taken up again, though it has gone on since
+    def mark(request, talk, early, held):
+        """What the windows of a request left behind: before its last few blocks, where its prompt began anew, and rarer further back (rungs, thin). Someone who changes an
+        earlier message, or wants another reply, goes back there; with one block missing the whole text is read again. They hold until memory is short (hia_rules.py). held: (place in the text, block) of the windows that stay with the conversation itself; places may share them."""
+        reach.pop(talk, None); reach[talk] = request.num_prompt_tokens
+        if len(reach) > 4096: stops.pop(t := next(iter(reach)), None); del reach[t]
+        stops.setdefault(talk, set()).add(request.num_prompt_tokens // size); mine = [u for u in marks if u.talk == talk]; at = {}; since = {}
+        for u in mine:                                      # neighbours have blocks in common: all places of the conversation are laid out anew
+            since.setdefault(u.end // size, u.when)
+            for b, h in u.blocks.values():
+                if b.block_hash == h and place.get(b.block_id, (0, 0))[1] == h: at.setdefault(place[b.block_id][0], {}).setdefault(get_group_id(h), []).append(b)
+        for i, b in early:
+            if b.block_hash is not None: at.setdefault(i, {}).setdefault(get_group_id(b.block_hash), []).append(b)
+        have = {i: set(x) for i, x in at.items()}
+        for i, b in held:
+            if b.block_hash is not None: have.setdefault(i, set()).add(get_group_id(b.block_hash))
+        full = {i for i, x in have.items() if plain_windows <= x}; good = {i + 1 for i in full if all(k in full for k in range(max(i + 1 - WIDTH, 0), i + 1))}
+        ends = good & stops[talk]; ends |= {e for e in (u.end // size for u in mine if u.mark == 2) if e in good}; inner = {e for e in good if e + 1 not in good or e in since} - ends
+        keep = thin([e * size for e in ends], [e * size for e in inner], reach[talk], size); junk = Unit(0, 0, rid_of(request)); marks[:] = [u for u in marks if u.talk != talk]
+        for e in sorted(keep):
+            own(u := Unit(e, since.get(e // size, q.now), rid_of(request), False, talk, 2 if e // size in ends else 1), [b for i in range(max(e // size - WIDTH - (e // size in ends), 0), e // size) for g in (narrow if e // size in ends else plain_windows) for b in at.get(i, {}).pop(g, ())]); marks.append(u); fresh_marks.append(u)
+        own(junk, [b for x in at.values() for y in x.values() for b in y]); drop(junk); marks.sort(key=lambda u: u.when)
+        n = sum(len(u.blocks) for u in marks) - int(pool.num_gpu_blocks * SHARE)      # with many conversations and little memory they would push out the conversations themselves
+        best.clear()
+        while n > 0 and marks: n -= max(release(cheapest()[1]), 1); count["marks"] += 1
+    def release(u):
+        """A place is given up, but not the blocks that the next one of the conversation needs too. Returns how many hold nothing any more."""
+        best.clear(); marks.remove(u)
+        for v in marks:
+            if v.talk == u.talk and u.end < v.end <= u.end + WIDTH * size: own(v, [b for b, h in list(u.blocks.values()) if v.end // size - WIDTH - (v.mark > 1) <= place.get(b.block_id, (-1, 0))[0]])
+        n = sum(owner.get(i) is u for i in u.blocks); drop(u); return n
+    def rid_of(request): return request.request_id
+    best = []                                               # what cheapest() found, until the places change
+    def cheapest():
+        """The next place to give up, of any conversation, and its cost: by the measure of spare(), as if the bases grew. The last ends of each conversation come after all others.
+        Costs are compared in powers of two; among equals the conversation left longest ago gives first."""
+        if best or not marks: return best[0] if best else (0, None)
+        by = {}; x = None; order = {t: i for i, t in enumerate(reach)}
+        for u in marks:
+            if u.mark < 3: by.setdefault(u.talk, ({}, {}))[u.mark == 1].setdefault(u.end, u)
+        for hold in HOLD, 0:
+            for t, (e, i) in by.items():
+                y = spare(e, i, reach.get(t, 0), size, hold)
+                if not y: continue
+                key = math.frexp(max(y[0][0], 1))[1], order.get(t, -1)
+                if x is None or key < x[0]: x = key, y[0][0], e.get(y[0][1]) or i[y[0][1]]
+            if x: x = x[1] if hold else 1 << 60, x[2]; break
+        best.append(x or (1 << 60, min(marks, key=lambda u: (u.when, u.end)))); return best[0]
+    def has_places():
+        c, u = cheapest(); return u is not None and c <= MOST, u is not None and c > MOST      # for hia_rules.py: near, far
+    def drop_place(n, near):
+        """Places are given up until n blocks more hold nothing. near: only those that cost little."""
+        got = 0; some = False
+        while got < n and has_places()[not near]: got += release(cheapest()[1]); count["marks"] += 1; some = True
+        return some
+    def lighten():
+        """Before a step: places to go back to are given up while VRAM and RAM together have less unused than the next steps may take, so that no conversation is lost for them."""
+        lack = lambda: KEEP + 40 - sum(max(q.unused(ram), 0) for ram in (0, 1))
+        for near in (True, False):
+            if marks and lack() > 0: drop_place(lack(), near)
+    q.lighten = lighten
+    def free(free_):
         def g(request, *a, **k):
-            rid = request.request_id; home.discard(rid); early = slid.pop(rid, []); last = [b for m in ms for b in m.req_to_blocks.get(rid, ())]; j = request.shared_prefix_boundary if fresh.pop(rid, True) else 0
-            r = f(request, *a, **k)
+            rid = request.request_id; home.discard(rid); runs.pop(rid, None); talk = talks.pop(rid, None) or next(number); early = slid.pop(rid, []) + [(place[b.block_id][0], b) for u in rest.pop(rid, ()) for b, h in u.blocks.values() if b.block_hash == h and b.block_id in place]; last = [b for g, m in enumerate(ms) if g not in narrow for b in m.req_to_blocks.get(rid, ())]; j = request.shared_prefix_boundary if fresh.pop(rid, True) else 0
+            late = [(where(ms[g], i), b) for g in narrow for i, b in enumerate(ms[g].req_to_blocks.get(rid, ())) if not b.is_null and b.block_hash is not None]; place.update((b.block_id, (i, b.block_hash)) for i, b in late)
+            r = free_(request, *a, **k)
             if j and request.num_prompt_tokens - j > 2 * size:        # windows at the end of a beginning shared by several: kept for the next of them
-                early = [b for b in early if b.block_hash is not None]; own(Unit(j, q.now, rid, True), early)
-            else: own(Unit(request.num_prompt_tokens, q.now, rid), early)
-            own(Unit(request.num_prompt_tokens, q.now, rid), last); return r
+                own(Unit(j, q.now, rid, True), [b for i, b in early if b.block_hash is not None and j // size - WIDTH - 1 <= i < j // size]); late += [(i, b) for i, b in early if j // size - WIDTH - 1 <= i < j // size]; early = [(i, b) for i, b in early if not j // size - WIDTH - 1 <= i < j // size]
+            e = request.num_prompt_tokens // size; f = max((i for i, _ in early + late), default=0) - WIDTH       # after a long reply its windows are not the last ones, but there the next turn goes on
+            core = lambda i: e - WIDTH <= i < e or i > f
+            zone = lambda i: core(i) or i in (e - WIDTH - 1, f)
+            early += late; end = [b for i, b in early if core(i)]; extra = [b for i, b in early if zone(i) and not core(i)]      # what the request still had may be a place inside its prompt, too
+            for x in [x for x in new_places if x[0] == rid]: del new_places[x]
+            mark(request, talk, [(i, b) for i, b in early if not zone(i)], [(i, b) for i, b in early if zone(i)])
+            if extra: own(u := Unit(request.num_prompt_tokens, q.now, rid, False, talk, 3), extra); marks.append(u); fresh_marks.append(u)      # the block more, for changed last words, is no part of the conversation itself
+            own(Unit(request.num_prompt_tokens, q.now, rid, False, talk), end + last); return r
         return g
     def gone(f):
         def g(b):
@@ -198,32 +313,57 @@ def units(co):
                 u = lost.pop(); count["killed"] += bool(u.blocks); drop(u)
             return r
         return g
+    def kind(u): return "place" if u.mark else "talk"
+    def door(u, asked, margin=True):
+        """The next place in RAM, as hia_rules.py sees it, for a block of u."""
+        r = q.parts[1]; d = r.fake_free_list_head.next_free_block; w = owner.get(d.block_id); some = r.num_free_blocks > 0; empty = some and not q.when.get(d.block_id, 0)
+        return hia_rules.Door(empty, margin, asked, "" if not some else "other" if w is None else kind(w), w is None or w.when < u.when)
     def move(b, u):
         """A block in VRAM is given to someone else: what it holds goes to RAM in the same step, before the block is cleared (saved) and written.
         Not if the RAM is needed by the request that asks, or holds only what was left later."""
         r = q.parts[1]
         if not PARK or b.block_id >= q.vram or b.block_hash is None or r.num_free_blocks <= q.need: return False
-        d = r.fake_free_list_head.next_free_block; w = owner.get(d.block_id)
-        if w is not None and w.when >= u.when: return False
-        r.popleft(); q.gone(d); pool._maybe_evict_cached_block(d); d.ref_cnt = 1; pool.move_block_hashes(b, d)
-        u.blocks[d.block_id] = (d, d.block_hash); owner[d.block_id] = u; q.moves.append((b, d)); count["parked"] += 1; return True
+        d = r.fake_free_list_head.next_free_block
+        if hia_rules.enter(hia_rules.NOW, kind(u), door(u, True)) not in ("use", "replace"): return False
+        r.popleft(); q.gone(d); pool._maybe_evict_cached_block(d); d.ref_cnt = 1; pool.move_block_hashes(b, d);
+        u.blocks[d.block_id] = (d, d.block_hash); owner[d.block_id] = u; q.moves.append((b, d)); count["parked"] += 1; place[d.block_id] = place.get(b.block_id, (0, 0)); return True
     def park():
         """Before a step: blocks of the conversations left longest ago move to RAM, a few at a time, so that VRAM is unused when windows
         return (back). Windows first, but global layers are read in RAM as long as the next turn lasts."""
-        v, r = q.parts; b = v._cached_head; todo, wide = [], []; n = min(PARK - v.num_free_blocks + q.kept, 96)
+        v, r = q.parts; b = v._cached_head; stow(); todo, wide, asked = [], [], False; n = min(PARK - v.num_free_blocks + q.kept, 96)
         while b is not None and b is not v.fake_free_list_tail and len(todo) < n:
             u = owner.get(b.block_id)
             if u is not None and b.block_hash is not None: (todo if get_group_id(b.block_hash) in narrow else wide).append((b, u))
             b = b.next_free_block
         todo += wide[:n - len(todo)]
-        for b, u in todo:
-            d = r.fake_free_list_head.next_free_block; w = owner.get(d.block_id)
-            if not r.num_free_blocks or owner.get(b.block_id) is not u or (w is not None and w.when >= u.when): break      # RAM holds only what is worth more
-            q.wide = True; r.popleft(); q.gone(d); q.wide = False; pool._maybe_evict_cached_block(d); d.ref_cnt = 1
-            while lost: drop(lost.pop())
-            if owner.get(b.block_id) is not u: d.ref_cnt = 0; r.append_n([d]); break
-            q.take(b); b.ref_cnt = 1; pool.move_block_hashes(b, d); del owner[b.block_id]; u.blocks.pop(b.block_id); u.blocks[d.block_id] = (d, d.block_hash); owner[d.block_id] = u
-            ms[0]._pending_cow_copies.append((b, d)); count["parked"] += 1
+        for i, (b, u) in enumerate(todo):
+            x = hia_rules.enter(hia_rules.AHEAD, kind(u), door(u, asked))
+            if x == "ask": seats(len(todo) - i); asked = True; x = hia_rules.enter(hia_rules.AHEAD, kind(u), door(u, True))
+            if x == "stay" or not away(b, u): break
+    def seats(n):
+        """Room in RAM for n blocks, by the rules (hia_rules.py): what is worth less goes before a whole conversation does."""
+        n -= max(q.unused(1), 0)
+        if n > 0: drop_place(n, True); drop_place(n - max(q.unused(1), 0), False)
+    def away(b, u):                                         # a block that nobody uses goes to the next place in RAM
+        r = q.parts[1]; d = r.fake_free_list_head.next_free_block
+        if owner.get(b.block_id) is not u: return False
+        q.wide = True; r.popleft(); q.gone(d); q.wide = False; pool._maybe_evict_cached_block(d); d.ref_cnt = 1
+        while lost: count["killed"] += bool(lost[-1].blocks) and not lost[-1].mark; drop(lost.pop())
+        if owner.get(b.block_id) is not u: d.ref_cnt = 0; r.append_n([d]); return False
+        q.take(b); b.ref_cnt = 1; pool.move_block_hashes(b, d); del owner[b.block_id]; u.blocks.pop(b.block_id); u.blocks[d.block_id] = (d, d.block_hash); owner[d.block_id] = u
+        ms[0]._pending_cow_copies.append((b, d)); count["parked"] += 1; place[d.block_id] = place.get(b.block_id, (0, 0)); return True
+    def stow():
+        """Places to go back to (mark) are read by nobody until someone does: they go to RAM at once, while VRAM is still to be had, as long as RAM is unused."""
+        n = min(96, q.parts[0].num_free_blocks - KEEP)       # nobody can have them until the copies are done, two steps later: a prompt takes 204 blocks in a step
+        for u in [u for u in fresh_marks if u.blocks]:
+            for b, _ in list(u.blocks.values()):
+                if b.block_id >= q.vram or b.ref_cnt or b.prev_free_block is None: continue
+                d = door(u, False, n > 0)
+                if hia_rules.enter(hia_rules.EARLY, "place", d) != "use" or not away(b, u):
+                    if not d.empty: fresh_marks.clear()     # RAM is full: they stay where they are; else the rest follows in the next step
+                    return
+                n -= 1
+        fresh_marks.clear()
     def copies(pairs):
         """The moves of this step, and the blocks to hold until they are done. All copies of a step run at once: a block that was to be moved
         and then became the target of another copy is not moved."""
@@ -248,7 +388,7 @@ def units(co):
             return r
         return g
     def take(b): q.of(b).remove(b); plain(b)
-    plain = q.gone; q.take = q.remove = take; q.gone = gone(q.gone); q.popleft_n = pop(q.popleft_n); q.moves, q.copies, q.park = [], copies, park
+    plain = q.gone; q.take = q.remove = take; q.gone = gone(q.gone); q.popleft_n = pop(q.popleft_n); q.moves, q.copies, q.park, q.stowing, q.runs = [], copies, park, lambda: bool(fresh_marks), runs
     for m in ms:
         if hasattr(m, "num_retained_tokens"): m._remove_blocks_in_range = slide(m, m._remove_blocks_in_range)
     co.allocate_new_computed_blocks = hit(co.allocate_new_computed_blocks); co.free = free(co.free); co.pop_blocks_for_free = free(co.pop_blocks_for_free)
@@ -283,6 +423,14 @@ def saved(f, caches, num_blocks):
         try: return f(out)
         finally: out.kv_cache_block_copies = pairs
     return g
+def ask(q, request, f):
+    """A request asks for blocks. If it gets them it runs from now on."""
+    r = f()
+    if r is not None and hasattr(q, "runs"): q.runs[request.request_id] = request
+    return r
+def before(q, some):                                        # a step
+    if some and hasattr(q, "lighten"): q.lighten()
+    if some and PARK > 0 and hasattr(q, "park") and (q.unused(0) < PARK or q.stowing()): q.park()
 def install():
     if RAM <= 0: return
     from vllm.logger import init_logger
@@ -338,11 +486,12 @@ def install():
             more = q.copies(pairs); return pairs + [KVCacheBlockCopy(b.block_id, d.block_id) for b, d in more], held + [d for _, d in more]
         return g
     wrap(KVCacheManager, "take_kv_cache_block_copies", take)
-    if PARK > 0:
-        def schedule(f):
-            def g(self, *a, **k):
-                q = self.kv_cache_manager.block_pool.free_block_queue
-                if hasattr(q, "park") and (self.running or self.waiting) and q.parts[0].num_free_blocks - q.kept < PARK: q.park()
-                return f(self, *a, **k)
-            return g
-        wrap(Scheduler, "schedule", schedule)
+    def asks(f):
+        def g(self, request, *a, **k): return ask(self.block_pool.free_block_queue, request, lambda: f(self, request, *a, **k))
+        return g
+    wrap(KVCacheManager, "allocate_slots", asks)
+    def schedule(f):
+        def g(self, *a, **k):
+            before(self.kv_cache_manager.block_pool.free_block_queue, self.running or self.waiting); return f(self, *a, **k)
+        return g
+    wrap(Scheduler, "schedule", schedule)
