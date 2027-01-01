@@ -21,9 +21,11 @@ HIA is on by default in all of them, from the length where it is faster than ful
 |---|---|---|
 | [`hia-llama-plus`](https://github.com/firelzrd/hiattn/tree/hia-llama-plus) | `hia-llama` | models larger than VRAM: the experts of MoE models stay in RAM and those in use in VRAM ([MoE Jukebox](https://github.com/firelzrd/moe-jukebox)), or are swapped between the two if they do not fit in RAM either; older KV cells move out of VRAM when it runs short; copies over the links of all GPUs ([bunsui](https://github.com/firelzrd/bunsui)) |
 | [`hia-vllm-plus`](https://github.com/firelzrd/hiattn/tree/hia-vllm-plus) | `hia-vllm` | trees of drafts, which make generation 17 to 33% faster; copies over the links of both GPUs (bunsui); 8-bit weights by default |
-| [`hia-gufo-plus`](https://github.com/firelzrd/hiattn/tree/hia-gufo-plus) | `hia-gufo` | trees of drafts, which make one request 16 to 32% faster and are worth less with several at once. On integrated GPUs the KV cache takes memory as texts grow, and keeps summaries of the least read parts when no more is free |
+| [`hia-gufo-plus`](https://github.com/firelzrd/hiattn/tree/hia-gufo-plus) | `hia-gufo` | trees of drafts, which make one request 16 to 32% faster and are worth less with several at once. |
 
 `hia-vllm` itself keeps older KV cells in RAM, saves the KV cache of a prompt to files by name, and lowers the precision of old text step by step when VRAM and RAM are full, before it drops a conversation. Another reply or a changed message mostly does not read the whole text again.
+
+On integrated GPUs the KV cache of `hia-gufo` takes memory as texts grow, and keeps only summaries of the least read parts when no more is free.
 
 No edition has all of the design yet. [What each edition has](docs/features.md) compares them part by part.
 

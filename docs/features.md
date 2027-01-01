@@ -19,7 +19,7 @@ The `-plus` branches have the same HIA as the branch they are built on, unless a
 | Cells split into upper and lower 4 bits, moved step by step | yes; by itself in `hia-llama-plus` (11) | no | no (3) | yes (4) | - (13) |
 | **When RAM runs short too** | | | | | |
 | Lower 4 bits dropped | yes | no | no | yes (4) | - (13) |
-| Only summaries kept (pruning) | yes | no | no | yes (5) | `hia-gufo-plus` (12) |
+| Only summaries kept (pruning) | yes | no | no | yes (5) | yes (12) |
 | Moved to an SSD | no | no | no | no | no |
 | **Sideload** | | | | | |
 | A kept KV cache is loaded from disk, not read again | part (6) | part (6) | part (7) | yes (8) | part (9) |
@@ -42,4 +42,4 @@ The `-plus` branches have the same HIA as the branch they are built on, unless a
 10. Qwen4 has sparse attention of its own and uses only the part that moves cells to RAM.
 11. In `hia-llama` with `HIATTN_PLANES=1`. `hia-llama-plus` does it when the KV cache may not fit in VRAM.
 12. Only on integrated GPUs, or with `MUSE_GLIMMER_KV_BUDGET`.
-13. Gufo keeps the cells with 4 bits from the start, the rounding the model was trained with, so there is no lower half to move or to drop. In `hia-gufo-plus` pruning is the first step (12).
+13. Gufo keeps the cells with 4 bits from the start, the rounding the model was trained with, so there is no lower half to move or to drop. Pruning is the first step (12).
