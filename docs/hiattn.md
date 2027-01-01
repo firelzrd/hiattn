@@ -227,6 +227,7 @@ With `HIATTN_OFFLOAD=1` the whole cache is in RAM, with its newest cells and a p
 
 - One sequence. If a cache holds several sequences in one stream, its cells do not follow one text, and full attention is used.
 - A context shift leaves a gap in the cells. With HIA on, the cells are moved together and the index is built again. Where that is not possible, or if a part is removed without a shift, full attention is used until the cache is cleared, and a message says so once.
+- Older cells that were split when VRAM ran short are read with 4 bits from then on, even while their lower 4 bits are still in RAM: to read those there (`HIATTN_LOWER=1`) makes generation several times slower (Qwen2.5-7B, 62k tokens, one RTX 3090 on PCIe 3.0 x16: 14 instead of 76 tokens/s), and they are not brought back to VRAM. They serve to put cells back into the cache. So when RAM runs short they are dropped all at once, not the least read first, which does not change replies. There is no choice of modes (`quality`, `balanced`, `speed`, `uma`) as in the edition for vLLM.
 - After pruning, a saved state holds the means of the pruned chunks, not their cells.
 - The index is not part of a saved state. It is built again from the cells after the state is loaded.
 - Contexts of one process share the work space of a GPU. They can use HIA in turns or from several threads, but the graphs of one wait for those of the other.
