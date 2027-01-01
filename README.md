@@ -10,7 +10,7 @@ HIA is a method, not one program. This repository holds an implementation for ea
 |---|---|---|---|---|
 | [`hia-llama`](https://github.com/firelzrd/hiattn/tree/hia-llama) | [llama.cpp](https://github.com/ggml-org/llama.cpp) | NVIDIA (CUDA), AMD (HIP, tested on a Radeon 8060S) | models with full-attention layers, 128 dimensions per head and 3 to 8 query heads per key head; no per-model code | no: full attention is used |
 | [`hia-qengine`](https://github.com/firelzrd/hiattn/tree/hia-qengine) | [QEngine](https://github.com/bpx03/QEngine) | NVIDIA, tested on two RTX 3090s | Inkling-2-Mini | yes |
-| [`hia-vllm`](https://github.com/firelzrd/hiattn/tree/hia-vllm) | [vLLM](https://github.com/vllm-project/vllm), through the recipe [Muse-Glimmer-1.5-30B-vLLM-2x-RTX3090](https://github.com/tonyd2wild/Muse-Glimmer-1.5-30B-vLLM-2x-RTX3090) | NVIDIA, tested on two RTX 3090s | Muse-Glimmer-1.5-30B | yes, four by default |
+| [`hia-vllm`](https://github.com/firelzrd/hiattn/tree/hia-vllm) | [vLLM](https://github.com/vllm-project/vllm), through the recipe [Muse-Glimmer-1.5-30B-vLLM-2x-RTX3090](https://github.com/tonyd2wild/Muse-Glimmer-1.5-30B-vLLM-2x-RTX3090) | NVIDIA, tested on two RTX 3090s | Muse-Glimmer-1.5-30B with 4-, 6- or 8-bit weights | yes, four by default |
 | [`hia-gufo`](https://github.com/firelzrd/hiattn/tree/hia-gufo) | [Gufo](https://github.com/gufo-org/gufo), through its [Muse Glimmer extension](https://github.com/franzmoca/muse-glimmer-gufo-extension) | AMD, tested on a Radeon 8060S | Muse-Glimmer-1.5-30B | yes |
 
 HIA is on by default in all of them, from the length where it is faster than full attention. The table shows how to turn it off.
@@ -20,8 +20,10 @@ HIA is on by default in all of them, from the length where it is faster than ful
 | Branch | Built on | Adds |
 |---|---|---|
 | [`hia-llama-plus`](https://github.com/firelzrd/hiattn/tree/hia-llama-plus) | `hia-llama` | models larger than VRAM: the experts of MoE models stay in RAM and those in use in VRAM ([MoE Jukebox](https://github.com/firelzrd/moe-jukebox)), or are swapped between the two if they do not fit in RAM either; older KV cells move out of VRAM when it runs short; copies over the links of all GPUs ([bunsui](https://github.com/firelzrd/bunsui)) |
-| [`hia-vllm-plus`](https://github.com/firelzrd/hiattn/tree/hia-vllm-plus) | `hia-vllm` | 8-bit weights, KV cache in RAM and trees of drafts as the default settings; the trees make generation 17 to 33% faster. Also 6-bit weights, with images, and a KV cache saved to files by name. When VRAM and RAM are full, conversations lose precision step by step instead of being lost. Another reply or a changed earlier message does not read the whole text again. Copies over the links of both GPUs (bunsui) |
+| [`hia-vllm-plus`](https://github.com/firelzrd/hiattn/tree/hia-vllm-plus) | `hia-vllm` | trees of drafts, which make generation 17 to 33% faster; copies over the links of both GPUs (bunsui); 8-bit weights by default |
 | [`hia-gufo-plus`](https://github.com/firelzrd/hiattn/tree/hia-gufo-plus) | `hia-gufo` | trees of drafts, which make one request 16 to 32% faster and are worth less with several at once. On integrated GPUs the KV cache takes memory as texts grow, and keeps summaries of the least read parts when no more is free |
+
+`hia-vllm` itself keeps older KV cells in RAM, saves the KV cache of a prompt to files by name, and lowers the precision of old text step by step when VRAM and RAM are full, before it drops a conversation. Another reply or a changed message mostly does not read the whole text again.
 
 No edition has all of the design yet. [What each edition has](docs/features.md) compares them part by part.
 
