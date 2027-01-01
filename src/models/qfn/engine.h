@@ -98,7 +98,9 @@ struct QpUnion {
 // src/models/qwen4/ is a thin model dir whose FAMILY file names this dir as its code base. This block keeps the
 // line count of the dims block it replaced in the R5.2 move, so __LINE__ of the code below is unchanged; the other
 // QE_Q35 branches below stay where they are used)
-#ifdef QE_Q35
+#ifdef QE_AGNES
+#include "../agnes/config.h"
+#elif defined(QE_Q35)
 #include "../qwen4/config.h"
 #else
 #include "config.h"
@@ -191,7 +193,11 @@ inline bool& g_small_card() { static bool b = false; return b; }
 // [q4-two-small-r1] small mode that keeps DFlash2 as the default drafter (flash_pp::SmallPick::dflash, flash_pp::small_dfl)
 inline bool& g_small_dfl() { static bool b = false; return b; }
 // (the rule is flash_pp::dfl_default_of, unit-tested in qfn_pp_plan_unit; this header does not include exchange_pp_plan.h)
+#ifdef QE_AGNES
+inline int dfl_default() { return 0; }  // (the DFlash2 drafter was trained on Qwen4: MTP drafts)
+#else
 inline int dfl_default() { return g_small_card() && !g_small_dfl() ? 0 : 1; }
+#endif
 // [q4-two-small-r2] small mode, a load that stops before its expert groups (Worker::load_deferred_groups: the free memory at the
 // budget is below the margin + the per-layer tables, so not even zero resident groups keep the margin free): the bytes it
 // was short, the largest over the ranks; qe_create's retry step (small_step) lowers the context by that much and resets it
@@ -650,7 +656,9 @@ inline std::string ckpt_dims_mismatch(const SafeTensors& st) {
     char b[256];
     snprintf(b, sizeof b, "checkpoint hidden x streams %lld, layers %s %d; this build: %s (hidden %d, %d layers)", rw,
              more ? "more than" : last ? "=" : "fewer than", LAYERS,
-#ifdef QE_Q35
+#ifdef QE_AGNES
+             "Agnes-3.1-Flash (flash_run_agnes / libqflash_agnes.so)",
+#elif defined(QE_Q35)
              "Qwen4-35B-A3B (flash_run_q35 / libqflash_q35.so)",
 #else
              "Qwen3.8-Flash-Next (flash_run / libqflash.so)",
@@ -1747,6 +1755,12 @@ private:
   private:
     void alloc_full(Layer& L);
     // expert cache
+    // the earlier layer of this worker whose tensors are byte for byte those of layer li (Agnes' repeated block), or -1: its
+    // device copies serve both. twin_: the expert groups (load_groups), dtwin_: every other matrix (load_layer).
+    // FLASH_TWIN=0: every layer keeps its own copies
+    std::vector<int> twin_, dtwin_;
+    void find_twins(const SafeTensors& st);
+    int twin_of(int li) const { return li >= 0 && li < (int)twin_.size() ? twin_[li] : -1; }
     void load_groups(const SafeTensors& st, Layer& L, const std::string& pre, const std::vector<char>& isc);
 #ifdef QE_Q35
     char* load_sh8(const SafeTensors& st, const std::string& pre, int g);  // [q35-nf4] INT8 shared-expert record

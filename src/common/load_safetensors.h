@@ -49,6 +49,13 @@ public:
     ~SafeTensors();
     bool has(const std::string& name) const { return tensors_.count(name) != 0; }
     const TensorInfo& get(const std::string& name) const;
+    // the names that start with `prefix`, without it
+    std::vector<std::string> names(const std::string& prefix) const {
+        std::vector<std::string> v;
+        for (auto i = tensors_.lower_bound(prefix); i != tensors_.end() && i->first.compare(0, prefix.size(), prefix) == 0; ++i)
+            v.push_back(i->first.substr(prefix.size()));
+        return v;
+    }
     // a tensor that lives elsewhere (another container mapped by the caller, which keeps the memory alive), e.g. the
     // DSV4 engine's GGUF mode; replaces an entry of the same name
     void put(const std::string& name, const TensorInfo& t) { tensors_[name] = t; }

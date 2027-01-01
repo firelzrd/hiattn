@@ -127,6 +127,11 @@ Q35_DEFAULTS = dict(served_name="qwen4-35b-a3b-qengine", lib="build/libqflash_q3
                     mtp_k=2)  # [q35-conf] 1 card: k=2 with the trunk-hidden chain beats k=3 and the confidence chain
 
 
+# Agnes-3.1-Flash (agnes_moe): the Qwen4 engine with 48 layers (libqflash_agnes.so). Everything a Qwen4 profile does holds
+# except the DFlash2 drafter, which was trained on Qwen4: MTP drafts
+AGNES_DEFAULTS = dict(Q35_DEFAULTS, served_name="agnes-3.1-flash-qengine", lib="build/libqflash_agnes.so")
+
+
 class Profile:
     def __init__(self, model_dir):
         self.model_dir = model_dir
@@ -157,7 +162,8 @@ class Profile:
         # [qwen4-35b] Qwen4-35B-A3B (qwen4_moe): the Flash-Next engine compiled with its dims (libqflash_q35.so); the
         # Flash family's server behaviour, its own library, name, card split and chat template (reasoning efforts
         # xhigh / high / low / off, a system line per effort)
-        self.q35 = self.model_type.startswith("qwen4_moe")
+        self.agnes = self.model_type.startswith("agnes_moe")
+        self.q35 = self.agnes or self.model_type.startswith("qwen4_moe")
         if self.q35:
             self.family = "qwen38-flash-next"
         self.vocab_size = text.get("vocab_size")
@@ -169,11 +175,11 @@ class Profile:
         self.eos_ids = sorted(set(eos if isinstance(eos, list) else [eos] if eos is not None else []))
         self.defaults = dict(FAMILIES[self.family])
         if self.q35:
-            self.defaults.update(Q35_DEFAULTS)
+            self.defaults.update(AGNES_DEFAULTS if self.agnes else Q35_DEFAULTS)
             # [q4int2-merge] checkpoint B (GPTQ dense trunk INT4) is served under its own name next to checkpoint A
             qq = cfg.get("qengine_quant") or {}
             if qq.get("dense_gptq_int4_trunk") or qq.get("dense_rtn_int4_trunk"):  # ([q4int2-review L9] RTN too)
-                self.defaults["served_name"] = Q35_DEFAULTS["served_name"] + "-int4"
+                self.defaults["served_name"] += "-int4"
 
     @property
     def is_glm(self):

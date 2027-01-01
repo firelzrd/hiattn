@@ -255,6 +255,9 @@ HARMONY_RULES = EffortRules("harmony (gpt-oss)", ("low", "medium", "high"), "med
 # the same) and off to enable_thinking=false before rendering
 QWEN4_RULES = EffortRules("qwen4", ("low", "high", "xhigh"), "high", None,
                           client={"medium": "high", "max": "xhigh", "minimal": "low"}, off=("off",), refuses=True)
+# Agnes-3.1-Flash chat_template.jinja: the Qwen4 efforts, but medium and high render the same prompt and unset = xhigh
+AGNES_RULES = EffortRules("agnes-3.1", ("low", "high", "xhigh"), "xhigh", None, {"medium": "high"},
+                          client={"max": "xhigh", "minimal": "low"}, off=("off",), refuses=True)
 # a template whose rendering fits none: the effort as sent; a request with no effort uses the xhigh entry (the
 # Qwen3.8 default), so a map with an xhigh entry still bounds clients that send none
 RAW_RULES = EffortRules("not recognised (efforts as sent)", EFFORT_NAMES, "xhigh", None)
@@ -283,7 +286,7 @@ def probe_rules(render, log=None):
 
 
 def _fit(out):
-    for rules in (QWEN_RULES, GLM_RULES, HARMONY_RULES, QWEN4_RULES):
+    for rules in (QWEN_RULES, GLM_RULES, HARMONY_RULES, QWEN4_RULES, AGNES_RULES):
         seen, ok = {}, True
         for e, text in out.items():
             if rules is HARMONY_RULES and e is not None and e not in rules.levels:

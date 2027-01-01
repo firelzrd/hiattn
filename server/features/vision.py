@@ -53,8 +53,8 @@ class VisionEncoder:
         mt = cfg.get("model_type", "")
         # [q35-vision] Qwen4-35B-A3B (qwen4_moe): the same tower shape as Flash-Next's (27 x 1152, out 2048); the Flash-Next
         # precision defaults (fp32 residual, fp16 GEMMs) apply, checked against an HF fp32 forward
-        flashlike = mt.startswith("qwen4_exp") or mt.startswith("qwen4_moe")
-        self.q35 = mt.startswith("qwen4_moe")
+        flashlike = mt.startswith(("qwen4_exp", "qwen4_moe", "agnes_moe"))
+        self.q35 = mt.startswith(("qwen4_moe", "agnes_moe"))
         # fp32 residual stream (GEMMs stay bf16): Qwen3.8-Flash-Next's tower is more sensitive to the bf16 residual
         # than the 27B one (vs HF fp32, test_screen.png: cos min 0.81 -> 0.88, mean 0.9981 -> 0.9992; 27B: already
         # 0.992 / 0.9997 in bf16, unchanged). Default: on for Flash-Next only (QE_VISION_RES32=0/1 overrides).

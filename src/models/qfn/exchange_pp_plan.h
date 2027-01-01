@@ -47,10 +47,18 @@ inline bool parse_par(const char* s, Par* out, std::string* err = nullptr, bool 
 }
 
 // ---------------------------------------------------------------- model shape (mirrors engine.h; static_asserts there)
-#ifdef QE_Q35
+#ifdef QE_AGNES
+constexpr int kLayers = 48;    // Agnes-3.1-Flash (src/models/agnes/config.h)
+#elif defined(QE_Q35)
 constexpr int kLayers = 40;    // [qwen4-35b] (the cost model's per-layer numbers stay QFN's: planning only)
 #else
 constexpr int kLayers = 48;
+#endif
+// layers with expert groups of their own (Agnes: 16..19 run three times with the same weights, Worker::find_twins)
+#ifdef QE_AGNES
+constexpr int kExpertLayers = 40;
+#else
+constexpr int kExpertLayers = kLayers;
 #endif
 constexpr int kQsaEvery = 4;   // layers 3, 7, ..., 47 are QSA (full attention), the others DeltaNet
 constexpr int kPleLayer = 1;   // the n-gram embedding (PLE) block sits in layer 1
@@ -965,7 +973,7 @@ inline bool slot_lazy_pick(bool ok, int slots, long long c_full, long long c_laz
 }
 inline double tp_routed_expert_bytes(int n) {
 #ifdef QE_Q35
-    return (double)kLayers * 1024.0 * ckpt_grp_bytes() / n;
+    return (double)kExpertLayers * 1024.0 * ckpt_grp_bytes() / n;
 #else
     return (double)kLayers * 2560.0 * 506880.0 / n;
 #endif

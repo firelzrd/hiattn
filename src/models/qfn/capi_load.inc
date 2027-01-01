@@ -592,7 +592,7 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
             t.unit = (double)NGRP * (double)GRP_BYTES;
             // (review L1) the MTP block's experts stay on the device and push as many trunk experts to the host
             const bool mtp_e = e->mst.has("mtp.layers.0.mlp.experts.gate_up_proj.weight_packed");
-            t.cold = std::min(40.0 * NE * t.unit, in.experts + (mtp_e ? (double)NE * t.unit : 0.0));
+            t.cold = std::min((double)flash_pp::kExpertLayers * NE * t.unit, in.experts + (mtp_e ? (double)NE * t.unit : 0.0));
             // the floor (review M1): tier_disk.h floor_experts, rows = every slot's verify rows (MTP k = 2: 3 rows)
             t.floor = (double)qe_disktier::floor_experts(NE, TOPK, 3LL * std::clamp(max_seqs_env(), 1, kMaxSlots)) * t.unit;
             if (env_set("FLASH_DISK_RAM_GB")) t.ram_cap = std::max(0.0, env_double("FLASH_DISK_RAM_GB", 0.0)) * 1e9;

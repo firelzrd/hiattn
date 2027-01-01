@@ -413,9 +413,17 @@ void Worker::load(const SafeTensors& st, const HostTables& ht, const SafeTensors
         }
     };
     L_.resize(LAYERS);
+    find_twins(st);
     for (int li = 0; li < LAYERS; li++) {
         if (!layer_here(li)) { L_[li].here = false; continue; }  // pipeline stage: another stage's layer
         small_abort_point();  // ([q4-two-small-r2fix] review L1)
+        if (dtwin_[li] >= 0) {  // (so far a layer holds its matrices only: groups, K / V and states come later)
+            const std::string pre = P + "layers." + std::to_string(li) + ".";
+            L_[li] = L_[dtwin_[li]];
+            if (views()) view_groups(L_[li], li, st, pre);
+            else ec_defer_l_.push_back({&st, pre, li});
+            continue;
+        }
         load_layer(st, L_[li], P + "layers." + std::to_string(li) + ".", li);
     }
     if (p_.last()) mixer_ = hc_from(st, P + "hyper_connection_mixer.", false);
@@ -804,8 +812,48 @@ char* Worker::load_sh8(const SafeTensors& st, const std::string& pre, int g) {
     return rec;
 }
 #endif
+void Worker::find_twins(const SafeTensors& st) {
+    twin_.assign(LAYERS, -1);
+    dtwin_.assign(LAYERS, -1);
+#ifdef QE_AGNES
+    if (!ec_defer_ || !env_int("FLASH_TWIN", 1)) return;
+    std::vector<std::thread> th;
+    for (int li = LOOP_L0 + LOOP_LEN; li < LOOP_L0 + LOOP_LEN * LOOP_N; li++) {
+        const int r = LOOP_L0 + (li - LOOP_L0) % LOOP_LEN;
+        if (!layer_here(li) || !layer_here(r)) continue;
+        th.emplace_back([&st, this, li, r] {  // (a fine-tune may have trained the passes apart: compared, not assumed)
+            const std::string a = P + "layers." + std::to_string(r) + ".", b = P + "layers." + std::to_string(li) + ".";
+            const std::vector<std::string> na = st.names(a), nb = st.names(b);
+            bool ex = !views(), dense = true;  // (a view worker reads the TP ranks' groups: no expert groups of its own)
+            for (const auto& n : nb)
+                if (!st.has(a + n)) (n.rfind("mlp.experts.", 0) == 0 || n.rfind("mlp.shared_expert.", 0) == 0 ? ex : dense) = false;
+            for (const auto& n : na) {
+                bool& same = n.rfind("mlp.experts.", 0) == 0 || n.rfind("mlp.shared_expert.", 0) == 0 ? ex : dense;
+                if (!same) continue;
+                same = st.has(b + n);
+                if (!same) continue;
+                const TensorInfo &ta = st.get(a + n), &tb = st.get(b + n);
+                same = ta.dtype == tb.dtype && ta.shape == tb.shape && ta.nbytes == tb.nbytes && !memcmp(ta.data, tb.data, ta.nbytes);
+            }
+            if (ex) twin_[li] = r;
+            if (dense) dtwin_[li] = r;
+        });
+    }
+    for (auto& t : th) t.join();
+    if (p_.rank == 0 && !views())
+        fprintf(stderr, "[flash] repeated block: of %d layers, %d use the expert groups and %d the other matrices of an earlier layer\n",
+                LOOP_LEN * (LOOP_N - 1), (int)std::count_if(twin_.begin(), twin_.end(), [](int t) { return t >= 0; }),
+                (int)std::count_if(dtwin_.begin(), dtwin_.end(), [](int t) { return t >= 0; }));
+#else
+    (void)st;
+#endif
+}
 void Worker::load_groups(const SafeTensors& st, Layer& L, const std::string& pre, const std::vector<char>& isc) {
-    prefetch_experts(st, pre, true);
+    // a layer whose expert tensors equal an earlier layer's: that layer's device groups and pinned host copies serve both
+    // (the same cold list: load_deferred_groups); with the disk tier its cold groups still go to their own place in the file
+    const int tw = &L == &mtp_ ? -1 : twin_of((int)(&L - L_.data()));
+    const Layer* const R = tw >= 0 ? &L_[tw] : nullptr;
+    if (!R) prefetch_experts(st, pre, true);
 #ifdef QE_Q35
     bool sh8 = false;  // [q35-nf4] the shared expert as INT8 records (its group slots stay unused)
     L.wf = nf4_layer_format(st, pre, sh8);
@@ -834,8 +882,10 @@ void Worker::load_groups(const SafeTensors& st, Layer& L, const std::string& pre
     L.ncold = nh;
     L.cgk = cl.cgk;  // [disk-tier-r3]
     const bool dt = dt_ && &L != &mtp_;  // [disk-tier-r2 / r3] cold groups live in the group file (+ the RAM tier), not pinned here
+    CHECK(!R || (R->ndev == nl && R->ncold == nh && R->cgk == L.cgk), "flash: %s: its cold groups differ from layer %d's", pre.c_str(), tw);
     bool dt_write = dt && dt_wb_;  // the first start: this load writes them
-    {  // the resident groups in VMM chunks (VRAM pressure while serving: vram_reclaim); hotness: the router prior
+    if (R) L.groups = R->groups;
+    else {  // the resident groups in VMM chunks (VRAM pressure while serving: vram_reclaim); hotness: the router prior
         const int li = &L == &mtp_ ? LAYERS : (int)(&L - L_.data());
         std::vector<double> hot;
         for (int k = 0; k < (NE + 1) * NGRP; k++)
@@ -850,7 +900,10 @@ void Worker::load_groups(const SafeTensors& st, Layer& L, const std::string& pre
         if (!L.groups && nl) L.groups = (char*)dalloc((size_t)nl * GRP_BYTES);
     }
     L.ndev = nl;
-    if (nh && !dt) {
+    if (R && !dt) {
+        L.hgroups = R->hgroups;
+        L.hgroups_h = R->hgroups_h;
+    } else if (nh && !dt) {
         char* hp;
         hp = pin_host(nullptr, (size_t)nh * GRP_BYTES, 4, false, {gpu_numa_node(dev_)});  // the card's NUMA node
         CUDA_CHECK(cudaHostGetDevicePointer((void**)&L.hgroups, hp, 0));
@@ -868,7 +921,7 @@ void Worker::load_groups(const SafeTensors& st, Layer& L, const std::string& pre
         g_s1.get(2 * 64 * SG8);
         const char* ptr[NGRP] = {};
         for (int g = 0; g < NGRP; g++)
-            if (gm[NE * NGRP + g] >= 0) ptr[g] = L.sh8[g] = load_sh8(st, pre, g);
+            if (gm[NE * NGRP + g] >= 0) ptr[g] = L.sh8[g] = R ? R->sh8[g] : load_sh8(st, pre, g);
         CUDA_CHECK(cudaMemcpy(L.gmap + kSh8Off, ptr, sizeof ptr, cudaMemcpyHostToDevice));
     }
 #endif
@@ -905,7 +958,7 @@ void Worker::load_groups(const SafeTensors& st, Layer& L, const std::string& pre
     static const int nth = env_set("FLASH_LOAD_THREADS") ? std::max(1, env_int("FLASH_LOAD_THREADS", 8)) : 8;
     std::vector<int> ks;
     for (int k = 0; k < (NE + 1) * NGRP; k++)
-        if (gm[k] >= 0 && !(sh8 && k >= NE * NGRP) && !(dt && !dt_write && gm[k] >= nl))  // ([disk-tier-r2] a reused file: no
+        if (gm[k] >= 0 && !(sh8 && k >= NE * NGRP) && !(dt && !dt_write && gm[k] >= nl) && !(R && (gm[k] < nl || !dt)))  // ([disk-tier-r2] a reused file: no
             ks.push_back(k);  // ([q35-nf4] INT8 shared expert: records above)                    // cold gather / repack)
     // [disk-tier-r23fix] (review M2) the first layer loaded with a reused group file: up to 3 of its cold groups (none: resident
     // ones) are re-derived first (gather + repack as below) and compared with the file; a stale file is rewritten by this load

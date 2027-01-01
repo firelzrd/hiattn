@@ -65,6 +65,7 @@ How many cards each model runs on:
 | Qwen4-35B-A3B | 1 × 24 GB | the whole model in VRAM |
 | Qwen4-35B-A3B | 2 | tensor parallel; P2P not needed |
 | Qwen4-35B-A3B | 3 | [mixed replicas](models/qwen4-35b-a3b.md#three-cards-mixed-replicas) (two cards + one card behind one port); `QE_REPLICAS=0`: tensor parallel over all three, for one user |
+| [Agnes-3.1-Flash](models/agnes-3.1-flash.md) | 1 or 2 × 24 GB | as Qwen4-35B-A3B |
 | Qwen4-35B-A3B | one 8-16 GB card, or two cards whose smaller one has 8-12 GB | small-VRAM mode (slower) |
 | DeepSeek-V4.1-Flash | 3 × 24 GB plus about 170 GB of host RAM; RTX 3000 / 4000 series only | tensor parallel |
 | GLM-5.3-Flash | 3 × 24 GB plus about 192 GB of host RAM | tensor parallel |

@@ -159,19 +159,30 @@ class Qwen4_35B(QwenFlashNext):
     LAYERS, NGRAM_ROWS, PLE_DIM = 40, 1250028, 128
 
 
+class Agnes31Flash(Qwen4_35B):
+    """Agnes-3.1-Flash (agnes_moe): Qwen4-35B-A3B's tensors with 48 layers; the routed experts of a BF16 source come from
+    --experts-gptq files (tools/experts_rtn.py writes uncalibrated ones)"""
+    name = "agnes-3.1-flash"
+    LAYERS = 48
+
+
 QwenFlashNext.LAYERS, QwenFlashNext.NGRAM_ROWS, QwenFlashNext.PLE_DIM = 48, 2500012, 160
 
-FAMILIES = {"qwen38-27b": Qwen38_27B, "qwen38-flash-next": QwenFlashNext, "qwen4-35b": Qwen4_35B}
+FAMILIES = {"qwen38-27b": Qwen38_27B, "qwen38-flash-next": QwenFlashNext, "qwen4-35b": Qwen4_35B,
+            "agnes-3.1-flash": Agnes31Flash}
 
 
 def flash_family(src_dir):
-    """the Flash-engine family of a source checkpoint by its config.json model_type (qwen4_moe: Qwen4-35B-A3B)"""
+    """the Flash-engine family of a source checkpoint by its config.json model_type (qwen4_moe: Qwen4-35B-A3B,
+    agnes_moe: Agnes-3.1-Flash)"""
     try:
         cfg = _json(os.path.join(src_dir, "config.json"))
     except (OSError, ValueError):
         return QwenFlashNext()
     t = cfg.get("text_config") or cfg
     mt = str(cfg.get("model_type") or t.get("model_type") or "")
+    if mt.startswith("agnes_moe"):
+        return Agnes31Flash()
     return Qwen4_35B() if mt.startswith("qwen4_moe") else QwenFlashNext()
 
 

@@ -111,7 +111,7 @@ inline std::string fmt(const char* f, double a = 0, double b = 0, double c = 0) 
 // Qwen4 INT6 groups are 602,112 B, 24.7 GB routed)
 inline double qfn_expert_host_est(int cards, const std::vector<double>& free_bytes, double grp_bytes = 0) {
 #ifdef QE_Q35
-    const double routed = 40.0 * 256 * 4 * (grp_bytes > 0 ? grp_bytes : 405504.0);  // [qwen4-35b] 40 layers x 256 experts x 4 groups (16.6 GB INT4)
+    const double routed = 40.0 * 256 * 4 * (grp_bytes > 0 ? grp_bytes : 405504.0);  // [qwen4-35b] 40 layers (Agnes: 40 distinct ones) x 256 experts x 4 groups (16.6 GB INT4)
 #else
     (void)grp_bytes;
     const double routed = 48.0 * 512 * 5 * 506880.0;

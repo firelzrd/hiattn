@@ -23,6 +23,7 @@ loads it through a C API. This file is the index for code work; read the AGENTS.
 | Qwen3.8-27B | `src/models/q27` | `--target qengine` | `build/libqengine.so` | 1-3 x 24 GB (2 x 16 GB works) |
 | Qwen3.8-Flash-Next | `src/models/qfn` | `--target flash_run qflash` | `build/libqflash.so`, `build/flash_run` | 2 or more cards |
 | Qwen4-35B-A3B | `src/models/qwen4` (dims only; code = `qfn`) | `--target flash_run_q35 qflash_q35` | `build/libqflash_q35.so`, `build/flash_run_q35` | 1 x 24 GB, or 8-16 GB in small-VRAM mode |
+| Agnes-3.1-Flash | `src/models/agnes` (dims only; code = `qfn`) | `--target flash_run_agnes qflash_agnes` | `build/libqflash_agnes.so`, `build/flash_run_agnes` | 1 x 24 GB or 2 cards |
 | Inkling-2-Mini | `src/models/inkling` | `OUT=build_srv bash src/models/inkling/build.sh` | `build_srv/libqinkling.so`, `build_srv/ink_run` | 1 x 24 GB, sm_86 only |
 | gpt-oss-120B | `src/models/gptoss` | `bash src/models/gptoss/build.sh` | `build_gptoss/libqgptoss.so`, `build_gptoss/gptoss_run` | 3 x 24 GB, sm_86 (sm_89 untested) |
 | DeepSeek-V4.1-Flash | `src/models/dsv4` | `bash src/models/dsv4/build.sh` | `build_dsv4/libqdsv4.so`, `build_dsv4/dsv4_run` | 3 x 24 GB + about 170 GB host RAM, sm_86 / sm_89 |
@@ -32,8 +33,8 @@ loads it through a C API. This file is the index for code work; read the AGENTS.
 13.1, CMake 3.24, a host compiler nvcc accepts): docs/build.md. Build only the targets you touch. The
 server finds the libraries at the output paths above.
 
-A change in `src/common/kernels/` reaches the 27B, Flash-Next, Qwen4 and GLM engines; a change in `src/models/qfn/`
-reaches Flash-Next and Qwen4.
+A change in `src/common/kernels/` reaches the 27B, Flash-Next, Qwen4, Agnes and GLM engines; a change in
+`src/models/qfn/` reaches Flash-Next, Qwen4 and Agnes.
 
 ## Code layout rules
 

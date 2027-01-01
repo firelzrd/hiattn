@@ -367,7 +367,7 @@ def plan_dense(S, keep16, int8, dense_gptq):
 
 def check_lists(keep16, int8, fam):
     """--keep-bf16 / --int8: refused by name when the engine cannot load the result (PLE k / v BF16: Qwen4-35B only)"""
-    ple_ok = set(PLE_PROJS) if fam.name == "qwen4-35b" else set()  # the Qwen4 engine loads BF16 PLE k / v as INT8
+    ple_ok = set(PLE_PROJS) if fam.name in ("qwen4-35b", "agnes-3.1-flash") else set()  # the Qwen4 engine loads BF16 PLE k / v as INT8
     for lst, nm, extra in ((keep16, "--keep-bf16", ple_ok), (int8, "--int8", set())):
         if not (set(lst) <= {"out_proj", "in_proj_qkv", "in_proj_z"} | extra and (("in_proj_qkv" in lst) == ("in_proj_z" in lst))
                 and (("ple.key_proj" in lst) == ("ple.value_proj" in lst))):
@@ -461,6 +461,11 @@ def conv_layer(args):
     if expg:
         want = {"gate_up_proj.weight_packed": ((NE, 2 * I, H // 8), torch.int32), "gate_up_proj.weight_scale": ((NE, 2 * I, H // 128), torch.float16),
                 "down_proj.weight_packed": ((NE, H, I // 8), torch.int32), "down_proj.weight_scale": ((NE, H, I // 128), torch.float16)}
+        for nm, r, c in (("gate_up_proj", 2 * I, H), ("down_proj", H, I)):  # INT6: the high bits
+            if pre + f"mlp.experts.{nm}.weight_hi" in expg:
+                want[nm + ".weight_hi"] = ((NE, r, c // 16), torch.int32)
+        if pre + "mlp.experts.kf_levels" in expg:
+            want["kf_levels"] = ((16,), torch.float16)
         assert sorted(expg) == sorted(pre + "mlp.experts." + k for k in want), sorted(expg)
         for k, (shp, dt) in want.items():
             t = expg[pre + "mlp.experts." + k]
@@ -507,16 +512,23 @@ def conv_layer(args):
     # (the AutoRound repack is not used with linked experts; --verify 0: nothing compared, not "true over 0 matrices")
     stats["experts_bitexact"] = None if expg else all(ver) if ver else "not checked"
     # shared expert: RTN (or calibrated GPTQ), fp16 scales (runs in the expert kernel); gate_up stacked like the experts
+    # next to kf / INT6 routed experts it stays BF16 (the engine: INT8 at load, and refuses a packed one beside kf)
     sh = {}
+    sh16 = any(k.endswith((".kf_levels", ".weight_hi")) for k in expg)
     for nm in ("gate_proj", "up_proj", "down_proj"):
         w = S.get(f"{pre}mlp.shared_expert.{nm}.weight")
+        if sh16:
+            out[f"{pre}mlp.shared_expert.{nm}.weight"] = w.contiguous()
+            stats[f"shared_expert.{nm}"] = "bf16 (INT8 at load)"
+            continue
         q, s, st = rtn_int4(w, torch.float16)
         sh[nm] = (q, s)
         stats[f"shared_expert.{nm}"] = st
-    out[pre + "mlp.shared_expert.gate_up_proj.weight_packed"] = torch.cat([sh["gate_proj"][0], sh["up_proj"][0]])
-    out[pre + "mlp.shared_expert.gate_up_proj.weight_scale"] = torch.cat([sh["gate_proj"][1], sh["up_proj"][1]])
-    out[pre + "mlp.shared_expert.down_proj.weight_packed"] = sh["down_proj"][0]
-    out[pre + "mlp.shared_expert.down_proj.weight_scale"] = sh["down_proj"][1]
+    if not sh16:
+        out[pre + "mlp.shared_expert.gate_up_proj.weight_packed"] = torch.cat([sh["gate_proj"][0], sh["up_proj"][0]])
+        out[pre + "mlp.shared_expert.gate_up_proj.weight_scale"] = torch.cat([sh["gate_proj"][1], sh["up_proj"][1]])
+        out[pre + "mlp.shared_expert.down_proj.weight_packed"] = sh["down_proj"][0]
+        out[pre + "mlp.shared_expert.down_proj.weight_scale"] = sh["down_proj"][1]
     for k, v in dense.items():  # calibrated GDN / shared expert / PLE replace the RTN tensors of the same names
         base = k[len(pre):].rsplit(".", 1)[0]
         if k in out:  # shared expert: same shape / dtype as the RTN tensors
@@ -760,13 +772,18 @@ def qengine_config(cfg, a, keep16, int8, dplan, mplan):
     elif old_id:
         cfg["qengine_checkpoint"] = old_id
         print(f"keeping qengine_checkpoint {old_id} of the existing config.json (--checkpoint-id sets another)")
-    cfg["qengine_quant_calibrated"] = {"dense_gptq": bool(a.dense_gptq), "experts_gptq": bool(a.experts_gptq),
+    exp = {"format": "int4", "calibrated": bool(a.experts_gptq)}  # the linked expert files (tools/experts_rtn.py: experts.json)
+    if a.experts_gptq and os.path.exists(os.path.join(a.experts_gptq, "experts.json")):
+        exp.update(json.load(open(os.path.join(a.experts_gptq, "experts.json"))))
+    sh16 = exp["format"] in ("kf", "int6")
+    cfg["qengine_quant_calibrated"] = {"dense_gptq": bool(a.dense_gptq), "experts_gptq": exp["calibrated"],
                                        "bf16_int8_at_load": a.keep_bf16}
     int4 = lambda kinds: any(x.startswith(("INT4", "calibrated")) for x in kinds)
     dense4 = [c for c, kinds in dplan.items() if int4(kinds) and not c.startswith("self_attn.")]
-    t = {"experts": ("linked per-layer files from " + os.path.basename(os.path.normpath(a.experts_gptq))) if a.experts_gptq
+    t = {"experts": ("linked per-layer files from " + os.path.basename(os.path.normpath(a.experts_gptq)) +
+                     ("" if exp["calibrated"] else f" ({exp['format']}: RTN from 16-bit, not calibrated)")) if a.experts_gptq
                     else "INT4: the source grid repacked losslessly (fp16 scales)",
-         "mlp.shared_expert": "calibrated GPTQ INT4 (--dense-gptq) where its files carry it, else RTN INT4 from 16-bit"
+         "mlp.shared_expert": "BF16 passed through (INT8 at load)" if sh16 else "calibrated GPTQ INT4 (--dense-gptq) where its files carry it, else RTN INT4 from 16-bit"
                               if a.dense_gptq else "INT4: RTN from 16-bit (fp16 scales)"}
     for c, kinds in dplan.items():
         t[c] = kinds[0] if len(kinds) == 1 else kinds
@@ -816,6 +833,17 @@ def qengine_config(cfg, a, keep16, int8, dplan, mplan):
                                    "scale_dtype": "float16"},
                        "layout": f"uint8 rows of {FAM.PLE_DIM + 2} bytes: {FAM.PLE_DIM} x int8 then the row's fp16 scale"},
     }
+    if sh16:  # kf / INT6: weight_packed holds level codes / the low 4 of 6 bits; docs/formats.md
+        e = groups.pop("int4_experts")
+        e["weights"] = dict(g(4 if exp["format"] == "kf" else 6, "float16"), type="float" if exp["format"] == "kf" else "int")
+        e["layout"] = ("codes 0..15 into kf_levels, w = fp16(level tag x scale)" if exp["format"] == "kf" else
+                       "u = q + 32: low 4 bits in weight_packed, high 2 bits in weight_hi, w = q x scale") + ", fp16 scales"
+        e["targets"] = e["targets"][:1]
+        groups[exp["format"] + "_experts"] = e
+        mt = [x for x in groups["int4_shared_expert"]["targets"][1:]] + (["re:mtp\\.layers\\.0\\.mlp\\.experts\\.(gate_up|down)_proj$"] if mtp4 else [])
+        groups["int4_shared_expert"]["targets"] = mt
+        if not mt:
+            del groups["int4_shared_expert"]
     if not dense4:
         del groups["int4_dense"]
     if mtp_rtn:  # RTN copies of BF16-source MTP attention / fc_* (QEngine runs the BF16 ones from mtp.safetensors as INT8)
@@ -975,7 +1003,7 @@ def main():
     if os.path.exists(off) and FAM.name == "qwen38-flash-next":
         shutil.copy(os.path.join(a.src, "tokenizer.json"), os.path.join(a.dst, "tokenizer.autoround.json"))
         shutil.copy(off, os.path.join(a.dst, "tokenizer.json"))
-    tr = a.token_rank or (os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "data", "flash-next", "token_rank.bin") if FAM.name == "qwen4-35b" else "")
+    tr = a.token_rank or (os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "data", "flash-next", "token_rank.bin") if FAM.name in ("qwen4-35b", "agnes-3.1-flash") else "")
     if tr and os.path.exists(tr) and not os.path.exists(os.path.join(a.dst, "token_rank.bin")):
         shutil.copy(tr, os.path.join(a.dst, "token_rank.bin"))
     cfg = qengine_config(json.load(open(os.path.join(a.src, "config.json"))), a, keep16, int8, dplan, mplan)

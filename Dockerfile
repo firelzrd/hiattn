@@ -134,7 +134,7 @@ RUN --mount=type=cache,id=qe-ccache,target=/root/.ccache \
     && ctest --test-dir build -E '^(vmm_range_unit|d8_unit)$' --output-on-failure
 COPY server ./server
 COPY tools/qformats ./tools/qformats
-COPY tools/qengine_convert.py tools/import_checkpoint.py ./tools/
+COPY tools/qengine_convert.py tools/import_checkpoint.py tools/experts_rtn.py ./tools/
 COPY tools/dsv4/gguf_set.py ./tools/dsv4/
 RUN set -u; n=0; ok=0; failed=""; \
     for t in test_agents test_assets test_bg_rearm test_content_markers test_dsv4_card_arrays test_dsv4_gguf_set test_dsv4_qetop \

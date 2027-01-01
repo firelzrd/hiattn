@@ -276,7 +276,9 @@ void Worker::alloc_state() {
         kv_auto_ = true;
         long long ng = 0;
         for (int k = 0; k < (NE + 1) * NGRP; k++) ng += p_.gcard[k] == p_.rank;
-        const double exp_b = (double)ng * ec_defer_l_.size() * GRP_BYTES + (double)ec_defer_l_.size() * (2 << 20);
+        size_t nx = 0;  // layers with groups of their own (find_twins)
+        for (auto& d : ec_defer_l_) nx += twin_of(d.li) < 0;
+        const double exp_b = (double)ng * nx * GRP_BYTES + (double)ec_defer_l_.size() * (2 << 20);
         const double resv = (env_double("FLASH_KV_AUTO_RESERVE_MB", 4096.0) + load_margin().total_mb) * 1048576.0;
         const double per = (kv_ram_tok_bytes() + (double)KV_LAYERS * IDX_HD * 2 / IDX_R) * p_.own;  // bytes per period
         const double avail = ((double)free_bytes() - exp_b - resv) * card_share_;

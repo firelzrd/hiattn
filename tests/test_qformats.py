@@ -5275,6 +5275,55 @@ def ngram_fp8_refuses_before_writing():
             assert not os.path.exists(out), (layout, scale, "output written before the refusal")
 
 
+@case
+def agnes_family():
+    """agnes_moe is its own family everywhere: Qwen4's tensors with 48 layers"""
+    from qformats import families, verify
+    for cfg in ({"model_type": "agnes_moe"}, {"text_config": {"model_type": "agnes_moe_text"}}):
+        fam, t = verify.family_of(cfg)
+        assert fam and (fam.name, fam.LAYERS) == ("agnes-3.1-flash", 48), (cfg, t)
+        with tempfile.TemporaryDirectory() as td:
+            json.dump(cfg, open(os.path.join(td, "config.json"), "w"))
+            assert type(families.flash_family(td)) is type(fam), cfg
+    q4, _ = verify.family_of({"model_type": "qwen4_moe"})
+    assert (q4.name, q4.LAYERS) == ("qwen4-35b", 40) and spec.NGRAM_D[fam.name] == spec.NGRAM_D[q4.name]
+
+
+@case
+def experts_rtn_files():
+    """tools/experts_rtn.py: names, shapes and decoded error of one layer's file in each format; kf beats INT4"""
+    import experts_rtn
+    NE, I, H = 3, 128, 256
+    rng = np.random.default_rng(1)
+    w = {"gate_up_proj": rng.normal(0, 0.02, (NE, 2 * I, H)), "down_proj": rng.normal(0, 0.02, (NE, H, I))}
+    w = {k: (v.astype(np.float32).view(np.uint32) >> 16).astype(np.uint16) for k, v in w.items()}
+    pre = "model.language_model."
+    errs = {}
+    with tempfile.TemporaryDirectory() as td:
+        src = os.path.join(td, "src")
+        os.makedirs(src)
+        ts = {f"{pre}layers.7.mlp.experts.{k}": (v, "BF16") for k, v in w.items()}
+        st.save_file(ts, os.path.join(src, "m.safetensors"))
+        json.dump({"weight_map": {k: "m.safetensors" for k in ts}}, open(os.path.join(src, "model.safetensors.index.json"), "w"))
+        for fmt in ("int4", "kf", "int6"):
+            out = os.path.join(td, fmt)
+            os.makedirs(out)
+            _, errs[fmt], _ = experts_rtn.layer((7, src, out, pre, fmt))
+            O = st.Source(out)
+            for k, v in w.items():
+                b = f"{pre}layers.7.mlp.experts.{k}"
+                x = (v.astype(np.uint32) << 16).view(np.float32)
+                q, s = O.get(b + ".weight_packed"), O.get(b + ".weight_scale")
+                assert q.shape == (*v.shape[:2], v.shape[2] // 8) and s.shape == (*v.shape[:2], v.shape[2] // 128), (fmt, k)
+                for e in range(NE):
+                    d = (spec.int4_g128(q[e], s[e], "F16") if fmt == "int4" else
+                         spec.int6_g128(q[e], O.get(b + ".weight_hi")[e], s[e]) if fmt == "int6" else
+                         spec.lut4_g128(q[e], s[e], O.get(f"{pre}layers.7.mlp.experts.kf_levels").view(np.uint16)))
+                    r = float(np.sqrt(((d - x[e]) ** 2).sum() / (x[e] ** 2).sum()))
+                    assert r < {"int4": 0.14, "kf": 0.12, "int6": 0.04}[fmt], (fmt, k, e, r)
+    assert max(errs["kf"]) < 0.9 * min(errs["int4"]) and max(errs["int6"]) < 0.5 * min(errs["kf"]), errs
+
+
 # pytest entry points (the cases above already ran at import; these report their outcome)
 def test_all_cases():
     assert not FAILS, FAILS

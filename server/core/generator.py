@@ -135,7 +135,7 @@ class Generator:
             raise EngineRefused(str(ex)) from None
         self.tok, tok_json, tok_note = prof.tokenizer(getattr(args, "tokenizer", None))
         # (Qwen4-35B-A3B runs the Flash engine family's server behaviour: its own name first, the family after)
-        fam = f"qwen4-35b-a3b, engine family {prof.family}" if getattr(prof, "q35", False) else prof.family
+        fam = f"{'agnes-3.1-flash' if getattr(prof, 'agnes', False) else 'qwen4-35b-a3b'}, engine family {prof.family}" if getattr(prof, "q35", False) else prof.family
         print(f"model {fam} ({prof.model_type or 'no model_type'}), tokenizer {tok_note}", flush=True)
         # [shared-srv] a family with its own prompt format renders through its renderer (DSV4: dsv4_chat.encode)
         if prof.defaults.get("renderer") == "dsv4":

@@ -29,7 +29,7 @@ import os
 import numpy as np
 
 from . import spec
-from .families import Qwen38_27B, Qwen4_35B, QwenFlashNext
+from .families import Agnes31Flash, Qwen38_27B, Qwen4_35B, QwenFlashNext
 from .sources import Refused
 from .st import ASSET_DIR, ESIZE, NP, FormatError, Source, is_asset, read_header, tensor_files
 
@@ -70,11 +70,13 @@ def family_of(cfg):
     mt = str(cfg.get("model_type") or t.get("model_type") or "")
     if mt.startswith("qwen4_moe"):
         return Qwen4_35B(), t
+    if mt.startswith("agnes_moe"):
+        return Agnes31Flash(), t
     if mt.startswith("qwen4_exp"):
         return QwenFlashNext(), t
     if mt.startswith("qwen3_5"):
         return Qwen38_27B(), t
-    return None, f"model_type {mt!r} is not a family QEngine checkpoints are defined for (qwen3_5, qwen4_exp, qwen4_moe)"
+    return None, f"model_type {mt!r} is not a family QEngine checkpoints are defined for (qwen3_5, qwen4_exp, qwen4_moe, agnes_moe)"
 
 
 class Store:

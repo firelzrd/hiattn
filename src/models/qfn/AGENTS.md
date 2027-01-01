@@ -2,13 +2,13 @@
 
 Qwen3.8-Flash-Next INT4 on 2 or more cards (tuned for 3 and 2 x RTX 3090; one card is not supported): EP experts,
 TP GDN / QSA heads, hyper-connections. The same code builds Qwen4-35B-A3B (one card and up) with `-DQE_Q35` (thin
-model dir `src/models/qwen4/`). Namespace `flash`.
+model dir `src/models/qwen4/`), and Agnes-3.1-Flash with `-DQE_AGNES` on top (`src/models/agnes/`). Namespace `flash`.
 
 ## Layout
 
 | File(s) | Holds |
 |---|---|
-| `config.h` | model dims (H, LAYERS, NE, TOPK, ...); Qwen4's are `../qwen4/config.h` (QE_Q35) |
+| `config.h` | model dims (H, LAYERS, NE, TOPK, ...); Qwen4's are `../qwen4/config.h` (QE_Q35), Agnes' `../agnes/config.h` (QE_AGNES) |
 | `engine.h` | Worker / Plan / Layer structs, constants, inline helpers |
 | `engine.cu` | the main TU: includes the worker pieces below in order inside `namespace flash` (`kv_seq.cu`, `load_probe.cu` hold a few kernels too) |
 | `load*.cuh`, `load_probe.*` | setup, plan, weight / expert loaders, allocation; per-card calibration |

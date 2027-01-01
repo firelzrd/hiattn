@@ -458,7 +458,11 @@ void Worker::load_deferred_groups() {
     struct G { double hot; int li, k; };
     std::vector<G> gs;
     long long shbytes = 0;  // the local shared-expert groups' device bytes (slots, or [q35-nf4 M1] INT8 records)
+    std::vector<int> uses(LAYERS, 1);  // layers served by a layer's groups (find_twins: those of a twin are not loaded again)
+    for (auto& d : ec_defer_l_)
+        if (twin_of(d.li) >= 0) uses[twin_of(d.li)]++;
     for (auto& d : ec_defer_l_) {
+        if (twin_of(d.li) >= 0) continue;
 #ifdef QE_Q35
         bool sh8 = false;
         (void)nf4_layer_format(*d.st, d.pre, sh8);
@@ -471,7 +475,7 @@ void Worker::load_deferred_groups() {
             const int e = k / NGRP;
             if (e == NE) { shbytes += shb; continue; }
             const double pr = (int)ec_prior_.size() == LAYERS * NE ? ec_prior_[(size_t)d.li * NE + e] : 0.0;
-            gs.push_back({(incold[(size_t)d.li * NE + e] ? -1.0 : 0.0) + pr, d.li, k});
+            gs.push_back({(incold[(size_t)d.li * NE + e] ? -1.0 : 0.0) + (uses[d.li] > 1 ? uses[d.li] * pr + 1e-9 : pr), d.li, k});
         }
     }
     std::stable_sort(gs.begin(), gs.end(), [](const G& a, const G& b) { return a.hot < b.hot; });
@@ -562,8 +566,12 @@ void Worker::load_deferred_groups() {
         // ([q4-two-small-r3fix] review L5: and the host-backed experts, for the two-card tier split by slot bytes)
         const long long ncg = std::max(0LL, (long long)gs.size() - nres_ring);
         std::set<long long> ckeys;
-        for (long long i = 0; i < ncg; i++) ckeys.insert((long long)gs[i].li * (NE + 1) + gs[i].k / NGRP);
-        dt_decide(ncg, (long long)ckeys.size(), wf);
+        long long ncu = 0, nku = 0;  // (the tier keeps a twin layer's cold groups apart: each use counts)
+        for (long long i = 0; i < ncg; i++) {
+            ncu += uses[gs[i].li];
+            if (ckeys.insert((long long)gs[i].li * (NE + 1) + gs[i].k / NGRP).second) nku += uses[gs[i].li];
+        }
+        dt_decide(ncu, nku, wf);
         // [disk-tier-r5b] one disk pass per prompt: the tier on, the big batch's reserved rows are backed now (what fits above the
         // margin) and the budget is taken again from what is free; the tier off, nothing was backed (the default layout)
         // ([q4-two-small-r3fix] review M4: a card holding all its groups backs it only above them and its ring)
@@ -595,10 +603,12 @@ void Worker::load_deferred_groups() {
     std::map<int, std::vector<char>> isc;
     for (auto& d : ec_defer_l_) isc[d.li].assign((NE + 1) * NGRP, 0);
     for (size_t i = 0; i < ncold; i++) isc[gs[i].li][gs[i].k] = 1;
+    for (auto& d : ec_defer_l_)
+        if (twin_of(d.li) >= 0) isc[d.li] = isc[twin_of(d.li)];
     for (size_t i = 0; i < ec_defer_l_.size(); i++) {
         auto& d = ec_defer_l_[i];
         small_abort_point();  // ([q4-two-small-r2fix] review L1)
-        if (i + 1 < ec_defer_l_.size()) prefetch_experts(*ec_defer_l_[i + 1].st, ec_defer_l_[i + 1].pre, false);
+        if (i + 1 < ec_defer_l_.size() && twin_of(ec_defer_l_[i + 1].li) < 0) prefetch_experts(*ec_defer_l_[i + 1].st, ec_defer_l_[i + 1].pre, false);
         load_groups(*d.st, L_[d.li], d.pre, isc[d.li]);
         g_load_drop.done(d.st, d.pre);  // (load_groups read the mapping synchronously)
     }

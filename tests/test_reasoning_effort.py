@@ -56,6 +56,22 @@ def test_template_kwargs_off():
     assert app.effort_warning("off", Q4) is None and "refuses" in app.effort_warning("bogus", Q4)
 
 
+def test_agnes_rules():
+    # Agnes-3.1-Flash: unset = xhigh, medium renders as high, other efforts refused (Qwen4's: unset = high, no medium)
+    from think_budget import AGNES_RULES, QWEN4_RULES, probe_rules
+
+    def template(unset, *efforts):
+        def render(e):
+            if e is not None and e not in efforts:
+                raise jinja2.TemplateError(f"Unexpected reasoning effort {e}")
+            return "effort " + {None: unset, "medium": "high"}.get(e, e)
+        return render
+    log = []
+    assert probe_rules(template("xhigh", "xhigh", "high", "medium", "low"), log.append) is AGNES_RULES and not log, log
+    assert probe_rules(template("high", "xhigh", "high", "low"), log.append) is QWEN4_RULES and not log, log
+    assert AGNES_RULES.level(None) == "xhigh" and AGNES_RULES.client_effort({"reasoning_effort": "max"})["reasoning_effort"] == "xhigh"
+
+
 def test_template_kwargs():
     assert "reasoning_effort" not in template_kwargs({}, True)
     assert template_kwargs({}, True, "low")["reasoning_effort"] == "low"
@@ -247,6 +263,7 @@ def test_args():
 def main():
     test_template_kwargs()
     test_template_kwargs_off()
+    test_agnes_rules()
     test_render(SAFE, True)
     n = 1
     for d in (FLASH, B27):

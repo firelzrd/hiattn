@@ -42,6 +42,14 @@ def _hf():
     return modeling_qwen4_exp, Qwen4ExpTextConfig
 
 
+def text_config(cfgj):
+    """the text config in qwen4_exp's words: Agnes-3.1-Flash (agnes_moe) is the same model with its own layer type names"""
+    t = dict(cfgj["text_config"])
+    names = {"agnes_delta_attention": "linear_attention", "agnes_global_attention": "qwen_sparse_attention"}
+    t["layer_types"] = [names.get(x, x) for x in t["layer_types"]] if t.get("layer_types") else None
+    return t
+
+
 def header(path):
     with open(path, "rb") as f:
         n = struct.unpack("<Q", f.read(8))[0]
@@ -169,7 +177,7 @@ def ref(a):
     cases = json.load(open(a.cases))
     src = src_dir(a)
     cfgj = json.load(open(os.path.join(src, "config.json")))
-    cfg = Qwen4ExpTextConfig(**cfgj["text_config"])
+    cfg = Qwen4ExpTextConfig(**text_config(cfgj))
     cfg._attn_implementation = "eager"
     S = LoraSrc(src, a.lora, a.lora_precision) if a.lora else Src(src)
     h0 = header(S.where[f"{P}layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight"])
@@ -236,7 +244,7 @@ def calib(a):
     cases = json.load(open(a.cases))
     src = src_dir(a)
     cfgj = json.load(open(os.path.join(src, "config.json")))
-    cfg = Qwen4ExpTextConfig(**cfgj["text_config"])
+    cfg = Qwen4ExpTextConfig(**text_config(cfgj))
     cfg._attn_implementation = "eager"
     S = LoraSrc(src, a.lora, "bf16") if a.lora else Src(src)
     k0 = f"{P}layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight"

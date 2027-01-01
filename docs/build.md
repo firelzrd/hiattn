@@ -20,11 +20,12 @@ cmake -B build -G Ninja
 cmake --build build --target qengine                        # Qwen3.8-27B        -> build/libqengine.so
 cmake --build build --target flash_run qflash               # Qwen3.8-Flash-Next -> build/libqflash.so, build/flash_run
 cmake --build build --target flash_run_q35 qflash_q35       # Qwen4-35B-A3B      -> build/libqflash_q35.so, build/flash_run_q35
+cmake --build build --target flash_run_agnes qflash_agnes  # Agnes-3.1-Flash    -> build/libqflash_agnes.so, build/flash_run_agnes
 cmake --build build --target qglm                           # GLM-5.3-Flash (Linux) -> build/libqglm.so
 python3 -m pip install -r requirements.txt   # torch: install the CUDA build matching your driver (see the file)
 ```
 
-Build only the models you run. `cmake --build build` without a target builds these four, a weight-conversion helper
+Build only the models you run. `cmake --build build` without a target builds these except Agnes-3.1-Flash, a weight-conversion helper
 (`qe_w8q`) and the unit tests. The other three engines have their own script, each for RTX 3090 code (sm_86) only:
 
 ```bash

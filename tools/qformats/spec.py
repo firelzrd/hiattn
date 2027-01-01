@@ -32,7 +32,7 @@ KF_MAG = (0.046, 0.1396, 0.2374, 0.3423, 0.458, 0.5914, 0.7577, 1.0)
 NF4_TAG_BITS = (0xc800, 0xc592, 0xc433, 0xc252, 0xc08d, 0xbdea, 0xb9d4, 0x0000,
                 0x3918, 0x3d26, 0x3fe0, 0x4168, 0x430d, 0x4480, 0x45c9, 0x4800)
 # the n-gram row width per family (D int8 values + 2 bytes fp16 scale)
-NGRAM_D = {"qwen38-flash-next": 160, "qwen4-35b": 128}
+NGRAM_D = {"qwen38-flash-next": 160, "qwen4-35b": 128, "agnes-3.1-flash": 128}
 
 
 def unpack(words, bits):
