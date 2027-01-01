@@ -59,18 +59,19 @@ The Q8 weights take about 5 GiB more per GPU than INT4, so that long contexts ne
 ```sh
 python3 convert_q8.py Muse-Glimmer-1.5-30B-Q6_K.gguf $MODELS/VLLM-glimmerq4 $MODELS/VLLM-glimmerq6
 WEIGHTS=q6 ./scripts/start.sh             # text only
-WEIGHTS=q6 IMAGES=4 ./scripts/start.sh    # with images, 864 blocks in place of 2,240 in VRAM
+WEIGHTS=q6 IMAGES=4 ./scripts/start.sh    # with images, which leaves less VRAM for the KV cache
 ```
 
-Against Q8 they take 2.8 GiB less per GPU, which goes to the KV cache: 2,240 blocks of 448 tokens in place of 1,168 with the default
-settings. Two RTX 3090s, tokens per second, measured:
+Against Q8 they take 2.8 GiB less per GPU, which goes to the KV cache: 2,704 blocks of 448 tokens in place of 1,632 with the default
+settings. Two RTX 3090s, one request, tokens per second, measured:
 
 | | Q6 | Q8 |
 |---|---|---|
-| Code, one request | 173 | 173 |
-| English prose | 74 to 77 | 79 to 83 |
-| Japanese prose | 59 | 57 to 58 |
-| Reading 26,500 tokens | 2,769 | 2,725 |
+| Code | 100 | 108 |
+| English prose | 80 | 78 |
+| Japanese prose | 62 | 69 |
+| After 61,000 tokens | 49 | 52 |
+| Seconds to read these 61,000 | 24.3 | 25.1 |
 
 The quality was compared in llama.cpp with the same GGUF file. Q6_K chose the same next token as Q8_0 at 97 to 98% of the places of Japanese
 text, code and a text of 32,000 tokens; the perplexity was 0.3 to 0.8% higher. Of 43 hard programming problems Q6_K solved 29, Q8_0
