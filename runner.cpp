@@ -87,6 +87,13 @@ struct ThoughtBudget {
   std::size_t forced_at{0};
 };
 
+/// Device memory that the encoder takes when the first image arrives.
+std::size_t LaterVisionBytes(const vision::Encoder* encoder) {
+  return encoder ? encoder->MaxBytes() -
+                       std::min(encoder->MaxBytes(), encoder->ResidentBytes())
+                 : 0;
+}
+
 class State final : public ext::TextRunnerState {
 public:
   State(CacheSlot& slot, cache::Adapter& adapter)
@@ -199,17 +206,27 @@ public:
   [[nodiscard]] ext::TextRunnerResourceClaim ResourceClaim() const override {
     ext::TextRunnerResourceClaim out;
     out.resident_weights_bytes = engine_->WeightBytes();
-    out.per_request_state_bytes = engine_->SessionBytes();
+    std::size_t per_request = engine_->SessionBytes();
     out.temporary_scratch_bytes = 0;  // allocated with the engine
-    out.retained_snapshot_capacity_bytes = ext::HostSnapshotBudgetBytes();
-    out.retained_snapshot_ceiling_bytes = ext::HostSnapshotCeilingBytes();
+    std::size_t snapshots = ext::HostSnapshotBudgetBytes();
+    std::size_t ceiling = ext::HostSnapshotCeilingBytes();
     std::size_t free = 0;
     std::size_t total = 0;
-    // The encoder takes its memory when the first image arrives.
-    const std::size_t later =
-        vision_ ? vision_->MaxBytes() -
-                      std::min(vision_->MaxBytes(), vision_->ResidentBytes())
-                : 0;
+    std::size_t later = LaterVisionBytes(vision_.get());
+    if (rocm::KvPool* const pool = engine_->pool()) {
+      // The prompt cache leaves what the sessions there are may still write,
+      // as it does when they take it at once.
+      const std::size_t kv = pool->Outstanding();
+      snapshots -= std::min(snapshots, kv / 2);
+      ceiling -= std::min(ceiling, kv);
+      if (pool->automatic())
+        per_request += engine_->LeastKvBytes();
+      else
+        later += (pool->blocks() - pool->ready_blocks()) * pool->block_bytes();
+    }
+    out.per_request_state_bytes = per_request;
+    out.retained_snapshot_capacity_bytes = snapshots;
+    out.retained_snapshot_ceiling_bytes = ceiling;
     if (hipMemGetInfo(&free, &total) == hipSuccess)
       out.state_capacity_bytes = free - std::min(free, later);
     out.requires_device_runtime_lock = true;
@@ -1110,9 +1127,15 @@ std::shared_ptr<ext::TextModelRunner> CreateMuseGlimmerRunner(
       if (!draft)
         return fail(why);
     }
-    auto engine =
-        std::make_shared<Engine>(std::move(model), std::move(draft),
-                                 EngineOptions{.max_context = context});
+    auto engine = std::make_shared<Engine>(
+        std::move(model), std::move(draft),
+        EngineOptions{.max_context = context,
+                      .kv_budget = rocm::KvBudget(),
+                      .kv_room = [encoder = vision.get()] {
+                        rocm::KvRoom room = rocm::MeasureKvRoom();
+                        room.later = LaterVisionBytes(encoder);
+                        return room;
+                      }});
     auto identity = Identity(*engine, artifact);
     return std::make_shared<Runner>(std::move(engine), std::move(tokenizer),
                                     std::move(vision), std::move(identity),

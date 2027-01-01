@@ -48,6 +48,7 @@
     "muse_glimmer_executor_test":   {"requires": ["hip", "testing"], "role": "test"},
     "muse_glimmer_attention_test":  {"requires": ["hip", "testing"], "role": "test"},
     "muse_glimmer_hia_test":        {"requires": ["hip", "testing"], "role": "test"},
+    "muse_glimmer_kv_pool_test":    {"requires": ["hip", "testing"], "role": "test"},
     "muse_glimmer_drafter_test":    {"requires": ["hip", "testing"], "role": "test"},
     "muse_glimmer_session_test":    {"requires": ["hip", "testing"], "role": "test"},
     "muse_glimmer_draft_probe":     {"requires": ["hip", "testing"], "role": "test"},

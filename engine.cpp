@@ -1,6 +1,7 @@
 #include "engine.hpp"
 
 #include <algorithm>
+#include <cstdio>
 #include <stdexcept>
 #include <utility>
 
@@ -10,6 +11,35 @@ namespace {
 /// A cancelled pass stops within a twelfth of its time or so.
 constexpr std::size_t kCancelGroups = 13;
 
+std::shared_ptr<rocm::KvPool> MakePool(const Config& c,
+                                       const EngineOptions& options) {
+  if (options.kv_budget == 0)
+    return nullptr;
+  const auto global =
+      static_cast<std::size_t>(std::ranges::count(c.sliding, 0));
+  if (options.kv_budget)
+    return std::make_shared<rocm::KvPool>(*options.kv_budget, c.num_kv_heads,
+                                          global, options.pass_rows);
+  if (!c.qat_rounding || global == 0 || !rocm::IsIntegratedGpu())
+    return nullptr;
+  const std::size_t room = options.kv_room().Bytes();
+  if (!rocm::KvPool::CanGrow() ||
+      room < rocm::KvPool::Least(c.num_kv_heads, global, options.pass_rows)) {
+    std::fprintf(stderr,
+                 "muse_glimmer: no automatic KV budget: %s; sessions take the "
+                 "memory of their contexts\n",
+                 rocm::KvPool::CanGrow() ? "too little memory is free"
+                                         : "the GPU cannot map memory later");
+    return nullptr;
+  }
+  return std::make_shared<rocm::KvPool>(room, c.num_kv_heads, global,
+                                        options.pass_rows, options.kv_room);
+}
+
+double Gib(std::size_t bytes) {
+  return static_cast<double>(bytes) / static_cast<double>(1ULL << 30U);
+}
+
 }  // namespace
 
 Engine::Engine(std::unique_ptr<rocm::DeviceModel> model,
@@ -17,13 +47,37 @@ Engine::Engine(std::unique_ptr<rocm::DeviceModel> model,
     : model_(std::move(model)),
       draft_(std::move(draft)),
       options_(options),
-      prefill_(*model_, options.pass_rows, 1, options.max_context,
-               draft_.get()),
+      pool_(MakePool(model_->config, options)),
+      prefill_(*model_, options.pass_rows, 1, options.max_context, draft_.get(),
+               pool_),
       decode_(*model_, kMaxVerifyRows, kMaxVerifyRows, options.max_context,
-              draft_.get()) {
+              draft_.get(), pool_) {
   if (draft_)
     drafter_ =
         std::make_unique<rocm::Drafter>(*model_, *draft_, kMaxDraftSessions);
+  if (pool_ && pool_->automatic()) {
+    // The weights and the engine's own memory are taken now, a session's are
+    // not. The pool has its first blocks already.
+    rocm::KvRoom room = options_.kv_room();
+    room.later += SessionBytes();
+    pool_->Limit(room.Bytes() + pool_->ready_blocks() * pool_->block_bytes());
+    std::fprintf(
+        stderr,
+        "muse_glimmer: KV budget %.1f GiB, automatic for an integrated GPU: "
+        "%.1f GiB free for the GPU, %.1f GiB available in the system less its "
+        "reserve, %.1f GiB of it for images and a session's other state; taken "
+        "as texts grow\n",
+        Gib(pool_->blocks() * pool_->block_bytes()), Gib(room.device),
+        Gib(room.host), Gib(room.later));
+  }
+}
+
+std::size_t Engine::LeastKvBytes() const {
+  const Config& c = config();
+  return rocm::KvPool::Least(
+      c.num_kv_heads,
+      static_cast<std::size_t>(std::ranges::count(c.sliding, 0)),
+      options_.pass_rows);
 }
 
 std::unique_ptr<Session> Engine::NewSession() const {

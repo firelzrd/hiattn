@@ -291,7 +291,8 @@ void HiaCache::Begin(std::uint32_t first_position, std::uint32_t rows) {
   choose = false;
   if (prompt)
     step = 0;
-  if (layers.empty() || min == 0 || first_position < min) {
+  // Full attention cannot read pruned chunks.
+  if (layers.empty() || (pruned == 0 && (min == 0 || first_position < min))) {
     chunks = step = 0;
     return;
   }

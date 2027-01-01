@@ -99,6 +99,16 @@ bool Covered(std::vector<std::pair<std::size_t, std::size_t>> ranges,
   return first >= end;
 }
 
+/// Whether a global layer's part of a row holds summaries.
+bool HoldsSummaries(const std::byte* row, std::uint32_t layer,
+                    std::uint32_t kv_heads) {
+  std::uint32_t word = 0;
+  std::memcpy(&word,
+              row + rocm::MarkWord(layer, kv_heads) * sizeof(std::uint32_t),
+              sizeof(word));
+  return word == rocm::kSummaryMark;
+}
+
 }  // namespace
 
 CacheSlot::CacheSlot(CacheAdapter& adapter, cache::MutationGuard& guard,
@@ -298,6 +308,8 @@ cache::Completion CacheAdapter::CapturePrivatePiece(const cache::Slot& slot,
         .version = kMetadataVersion,
         .position = session.position,
         .has_logits = session.logits.empty() ? 0U : 1U};
+    if (session.cache->blocks)
+      session.cache->blocks->Hold(session.position);
     std::memcpy(out.data(),
                 reinterpret_cast<const std::byte*>(&metadata) + offset,
                 out.size());
@@ -328,12 +340,90 @@ cache::Completion CacheAdapter::CopyRowsOut(const cache::Slot& slot,
     throw std::invalid_argument("rows out of range");
   if (first == end)
     return Done();
+  if (id == kGlobal && session.cache->blocks)
+    return CopyPooledOut(session, static_cast<std::uint32_t>(first),
+                         static_cast<std::uint32_t>(end), out, stream);
   return Copy(out.data(), out.size(), false, stream,
               [&](std::byte* bytes, hipStream_t native) {
                 rocm::CopyStateOut(
                     Rows(session, id), static_cast<std::uint32_t>(first),
                     static_cast<std::uint32_t>(end - first), bytes, native);
               });
+}
+
+cache::Completion CacheAdapter::CopyPooledOut(const Session& session,
+                                              std::uint32_t first,
+                                              std::uint32_t end,
+                                              std::span<std::byte> out,
+                                              cache::Stream& stream) const {
+  rocm::KvBlocks& blocks = *session.cache->blocks;
+  const auto lock = blocks.pool().Lock();
+  blocks.Copied(first, end);
+  const rocm::StateRows rows = Rows(session, kGlobal);
+  return Copy(out.data(), out.size(), false, stream,
+              [&](std::byte* bytes, hipStream_t native) {
+                rocm::CopyStateOut(rows, first, end - first, bytes, native);
+                for (std::uint32_t i = 0; i < rows.count; ++i) {
+                  bool any = false;
+                  for (cache::Rows at = first / kGlobalChunk;
+                       !any && at * kGlobalChunk < end; ++at)
+                    any = blocks.IsPruned(i, static_cast<std::uint32_t>(at));
+                  if (any)
+                    rocm::CopySummariesOut(rows, i, blocks.Sums(i), first,
+                                           end - first, bytes, native);
+                }
+                // The blocks may be another text's once the lock is gone.
+                Check(hipStreamSynchronize(native));
+              });
+}
+
+cache::Completion CacheAdapter::CopyPooledIn(CacheSlot& slot,
+                                             std::uint32_t first,
+                                             std::uint32_t end,
+                                             std::span<const std::byte> in,
+                                             cache::Stream& stream) {
+  rocm::KvBlocks& blocks = *slot.session_->cache->blocks;
+  const auto lock = blocks.pool().Lock();
+  const std::size_t row = Component(kGlobal).row_bytes;
+  const std::uint32_t heads = engine_->config().num_kv_heads;
+  const std::size_t chunks = engine_->options().max_context / kGlobalChunk + 1;
+  slot.summaries_.resize(blocks.layers() * chunks);
+  std::vector<bool> any(blocks.layers());
+  for (std::uint32_t at = first; at < end; ++at) {
+    for (std::uint32_t i = 0; i < blocks.layers(); ++i) {
+      if (HoldsSummaries(in.data() + (at - first) * row, i, heads)) {
+        ++slot.summaries_[i * chunks + at / kGlobalChunk];
+        any[i] = true;
+      }
+    }
+  }
+  blocks.Load(first, end, [&](std::size_t layer, std::uint32_t chunk) {
+    return slot.summaries_[layer * chunks + chunk] != 0;
+  });
+  const rocm::StateRows rows = Rows(*slot.session_, kGlobal);
+  auto done = Copy(const_cast<std::byte*>(in.data()), in.size(), true, stream,
+                   [&](std::byte* bytes, hipStream_t native) {
+                     rocm::CopyStateIn(rows, first, end - first, bytes, native);
+                     for (std::uint32_t i = 0; i < rows.count; ++i) {
+                       if (any[i])
+                         rocm::CopySummariesIn(rows, i, blocks.Sums(i), first,
+                                               end - first, bytes, native);
+                     }
+                     Check(hipStreamSynchronize(native));
+                   });
+  // What is loaded without a gap may be pruned to make room for the rest.
+  const std::lock_guard loaded_lock(slot.loaded_mutex_);
+  auto ranges = slot.loaded_[kGlobal.value - 1];
+  ranges.emplace_back(first, end);
+  std::ranges::sort(ranges);
+  std::size_t whole = 0;
+  for (const auto& [from, to] : ranges) {
+    if (from > whole)
+      break;
+    whole = std::max(whole, to);
+  }
+  blocks.Loaded(static_cast<std::uint32_t>(whole));
+  return done;
 }
 
 void CacheAdapter::BeginRestore(
@@ -353,6 +443,9 @@ void CacheAdapter::BeginRestore(
       s.guard_.BeforeOverwrite(component.id, 0, all);
   }
   s.session_->cache->hia.Reset();
+  if (s.session_->cache->blocks)
+    s.session_->cache->blocks->Release();
+  s.summaries_.clear();
   s.expected_ = std::move(expected);
   s.loaded_.assign(components_.size(), {});
   s.metadata_ = {};
@@ -377,13 +470,35 @@ cache::Completion CacheAdapter::CopyRowsIn(cache::Slot& slot,
       throw std::invalid_argument("rows out of range");
     if (first == end)
       return Done();
+    const bool pooled = id == kGlobal && s.session_->cache->blocks != nullptr;
+    if (id == kGlobal && !pooled && engine_->config().qat_rounding) {
+      const std::uint32_t heads = engine_->config().num_kv_heads;
+      const std::size_t layers =
+          component.row_bytes /
+          (rocm::MarkWord(1, heads) - rocm::MarkWord(0, heads)) /
+          sizeof(std::uint32_t);
+      for (cache::Rows at = first; at < end;
+           at += kGlobalChunk - at % kGlobalChunk) {
+        for (std::uint32_t i = 0; i < layers; ++i) {
+          if (HoldsSummaries(in.data() + (at - first) * component.row_bytes, i,
+                             heads))
+            throw std::runtime_error(
+                "muse_glimmer: the checkpoint has pruned rows, which need "
+                "MUSE_GLIMMER_KV_BUDGET");
+        }
+      }
+    }
     auto done =
-        Copy(const_cast<std::byte*>(in.data()), in.size(), true, stream,
-             [&](std::byte* bytes, hipStream_t native) {
-               rocm::CopyStateIn(
-                   Rows(*s.session_, id), static_cast<std::uint32_t>(first),
-                   static_cast<std::uint32_t>(end - first), bytes, native);
-             });
+        pooled
+            ? CopyPooledIn(s, static_cast<std::uint32_t>(first),
+                           static_cast<std::uint32_t>(end), in, stream)
+            : Copy(const_cast<std::byte*>(in.data()), in.size(), true, stream,
+                   [&](std::byte* bytes, hipStream_t native) {
+                     rocm::CopyStateIn(Rows(*s.session_, id),
+                                       static_cast<std::uint32_t>(first),
+                                       static_cast<std::uint32_t>(end - first),
+                                       bytes, native);
+                   });
     const std::lock_guard lock(s.loaded_mutex_);
     s.loaded_[id.value - 1].emplace_back(first, end);
     return done;
@@ -445,6 +560,10 @@ bool CacheAdapter::Validate(
                    has_rows ? cache::FirstChunkRow(component, rows) : 0,
                    has_rows ? rows : component.state_bytes);
   }
+  // Summaries are of use only when all of their chunk came.
+  good = good && std::ranges::all_of(s.summaries_, [](std::uint8_t count) {
+           return count == 0 || count == kGlobalChunk;
+         });
   if (!good) {
     s.failed_ = true;
     return false;
@@ -466,6 +585,8 @@ bool CacheAdapter::Invalidate(cache::Slot& slot) noexcept {
   try {
     auto& s = As(slot);
     s.Release();
+    if (s.session_->cache->blocks)
+      s.session_->cache->blocks->Release();
     s.session_->position = s.session_->written = 0;
     s.session_->logits.clear();
     s.expected_.clear();

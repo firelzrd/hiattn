@@ -42,6 +42,59 @@ their packed KV cache; with GGUF weights full attention is used.
   copied: the kernels read the tiles where they are.
 - A mean stands for the keys of its chunk that are not read.
 
+## A budget for the KV cache
+
+On an integrated GPU the rows of the global layers of all sessions lie in one
+pool, which takes memory 20 MiB at a time as texts grow. It may take what the
+model leaves free: the smaller of the GPU's free memory and the system's
+available memory less Gufo's reserve (`--cache-ram-reserve-bytes`), less what
+images and a session's other state need. The server prints the limit and these
+figures when it loads. Before each step the pool looks at what is free then, so
+it leaves alone what other programs have taken since.
+
+`MUSE_GLIMMER_KV_BUDGET=GIB`, a decimal number, sets the limit instead, on any
+GPU; `0` turns the pool off. Without it every session takes the memory of its
+whole context, and nothing below applies. That is the default on discrete GPUs,
+and with GGUF weights, which have no pool.
+
+Rows stay where they are written. While the pool may grow, replies are the same
+as without it. When it may not, the text least likely to be read again is pruned
+to its summaries, 512 tokens of one layer at a time:
+
+- The likelihood is judged by how often decoding opened a block, counted in
+  powers of two; a prompt counts as one opening at most. Among equals it is
+  judged by when the block was last opened or written, and then the earlier
+  place in the text goes first.
+- The first block of a text stays, and 1.25 times the chunks that decoding opens
+  (61,440 tokens with the defaults), per session and layer. Only when all
+  sessions are down to that and more is needed, they lose more; the server says
+  so once.
+- A pruned chunk is never opened again. Its mean stands for its 64 keys. A
+  session with pruned chunks uses HIA at any length, whatever the settings.
+- There is no step before pruning that lowers the precision: these rows have 4
+  bits per value, the rounding the model was trained with.
+
+The rows need 4,160 bytes per token, so 1 GiB holds 258,000 tokens. The smallest
+budget is about 258 MiB with the defaults. Windows of the sliding layers,
+summaries and the drafter's context are not part of it, and are never pruned.
+
+In the prompt cache the rows of pruned chunks hold their summaries, at the same
+size. A server without a budget cannot use such an entry, and reads the prompt
+again. How often a block was opened is not stored: a restored text starts anew.
+
+Tested on the machine below with two sessions of 87k and 85k tokens: with 2 GiB
+the replies were the same as without a budget. With 0.5 and 0.3 GiB every
+request was answered and no text was read again. Replies get worse with what is
+pruned.
+
+Going on, another reply and a changed message read as much again as without a
+budget: at most 230 tokens, and about 1,000 when the end of a long first message
+was changed (two sessions of 24k and 22k tokens). That was so with 0.1 GiB too,
+which holds only 26k of these 45k tokens. But the blocks of the first session had
+been opened by then, so the second one lost nearly all of its text: it found one
+of its four codes, the first one all four. Give the budget room for what is in
+use; the server warns when it is too small.
+
 ## Results
 
 Radeon 8060S (Strix Halo), DFlash2 drafting, 241k tokens, measured.
@@ -76,5 +129,7 @@ The measurement took 2.8 s.
   chose. With both variables `0` the usual kernels run, but a prompt that an
   earlier start with HIA left in the disk cache is still used as it is.
 - Tested on `gfx1151` only, and not above 241k tokens.
-- `muse_glimmer.hia` tests the start length, not what the HIA kernels compute.
-  They were checked through the server with the tasks above.
+- `muse_glimmer.hia` tests the start length. `muse_glimmer.kv_pool` compares the
+  attention of the HIA kernels, with and without pruned chunks, with the CPU, but
+  not which chunks they choose. That was checked through the server with the
+  tasks above.

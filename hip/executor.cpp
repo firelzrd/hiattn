@@ -28,15 +28,19 @@ KvCache::~KvCache() {
 
 Executor::Executor(const DeviceModel& model, std::uint32_t max_rows,
                    std::uint32_t max_logit_rows, std::uint32_t max_context,
-                   const DraftModel* draft)
+                   const DraftModel* draft, std::shared_ptr<KvPool> pool)
     : model_(model),
       draft_(draft),
+      pool_(std::move(pool)),
       max_rows_(max_rows),
       max_logit_rows_(std::min(max_logit_rows, max_rows)),
       max_context_(max_context) {
   const Config& c = model.config;
   if (max_rows == 0 || max_logit_rows == 0 || max_context == 0)
     throw std::invalid_argument("muse_glimmer: empty executor");
+  if (pool_ && !c.qat_rounding)
+    throw std::invalid_argument(
+        "muse_glimmer: MUSE_GLIMMER_KV_BUDGET needs Meta's INT4 weights");
   if (Hia().On() && c.qat_rounding)
     HiaCalibrate(c.num_kv_heads, max_context, max_rows);
   const std::size_t widest = std::max({c.hidden_size, c.ffn_size, c.QDim()});
@@ -79,7 +83,7 @@ Executor::Executor(const DeviceModel& model, std::uint32_t max_rows,
                        c.num_kv_heads,
                        std::min(max_context_, c.sliding_window + kMaxGemvRows),
                        kSlidingSegments)));
-    if (Hia().On() && c.qat_rounding)
+    if ((Hia().On() || pool_) && c.qat_rounding)
       place(hia_, HiaScratchFloats(c.num_kv_heads, max_context_, max_rows_));
     if (draft_ != nullptr) {
       // They hold the drafter's keys and values afterwards.
@@ -93,6 +97,8 @@ Executor::Executor(const DeviceModel& model, std::uint32_t max_rows,
   };
   layout();
   Check(hipStreamCreate(&stream_), "stream");
+  if (pool_)
+    pool_->AddStream(stream_);
   Check(hipMalloc(&scratch_, size), "scratch memory");
   base = static_cast<std::uint8_t*>(scratch_);
   layout();
@@ -107,6 +113,8 @@ Executor::Executor(const DeviceModel& model, std::uint32_t max_rows,
 Executor::~Executor() {
   if (stream_ != nullptr) {
     (void)hipStreamSynchronize(stream_);
+    if (pool_)
+      pool_->RemoveStream(stream_);
     (void)hipStreamDestroy(stream_);
   }
   (void)hipFree(scratch_);
@@ -139,7 +147,7 @@ std::size_t Executor::CacheBytes(std::uint32_t max_context) const {
   for (std::uint32_t i = 0; i < c.num_layers; ++i) {
     if (c.IsSliding(i))
       bytes += ring * half_row;
-    else
+    else if (!pool_)
       bytes += all * (c.qat_rounding ? packed_row : half_row);
   }
   if (draft_ != nullptr)
@@ -174,6 +182,7 @@ std::unique_ptr<KvCache> Executor::CreateCache(std::uint32_t max_context,
   // Attention multiplies masked slots by zero, so they must be finite.
   Check(hipMemset(cache->allocation, 0, cache->bytes), "clearing a cache");
   auto* at = static_cast<std::uint8_t*>(cache->allocation);
+  std::vector<std::uint32_t> pooled;
   for (std::uint32_t i = 0; i < c.num_layers; ++i) {
     // Without the trained rounding a global layer keeps binary16 keys and
     // values of every position, like a sliding one a ring.
@@ -187,6 +196,9 @@ std::unique_ptr<KvCache> Executor::CreateCache(std::uint32_t max_context,
                                .v_meta = nullptr,
                                .packed = false});
       at += 2 * half;
+    } else if (pool_) {
+      pooled.push_back(i);
+      cache->layers.emplace_back();  // below
     } else {
       const std::size_t codes = code_tile * all;
       const std::size_t meta = meta_tile * all;
@@ -208,7 +220,7 @@ std::unique_ptr<KvCache> Executor::CreateCache(std::uint32_t max_context,
                               .v = reinterpret_cast<std::uint16_t*>(at + half),
                               .ring_tiles = ring});
   }
-  if (Hia().On() && c.qat_rounding) {
+  if ((Hia().On() || pool_) && c.qat_rounding) {
     const std::uint32_t tiles =
         RoundUp(max_context / kHiaChunk + 1, kKeyTile) / kKeyTile;
     const std::size_t half = half_tile * tiles;
@@ -252,6 +264,12 @@ std::unique_ptr<KvCache> Executor::CreateCache(std::uint32_t max_context,
               reinterpret_cast<std::uint32_t*>(to + 2 * half + subs + bias)};
       to += each;
     }
+  }
+  if (pool_) {
+    cache->blocks =
+        std::make_unique<KvBlocks>(pool_, cache->hia, pooled, max_context);
+    for (std::size_t i = 0; i < pooled.size(); ++i)
+      cache->layers[pooled[i]] = cache->blocks->View(i);
   }
   return cache;
 }
@@ -533,6 +551,14 @@ bool Executor::Forward(std::span<const Run> runs,
     if (token < 0 || static_cast<std::uint32_t>(token) >= c.vocab_size)
       throw std::invalid_argument("muse_glimmer: token out of range");
   }
+  std::unique_lock<std::recursive_mutex> lock;
+  if (pool_) {
+    lock = pool_->Lock();
+    // Room for one run may come from another, which then has to choose anew.
+    for (const Run& run : runs)
+      run.cache->blocks->Write(run.first_position,
+                               run.first_position + run.rows);
+  }
   for (const Run& run : runs)
     run.cache->hia.Begin(run.first_position, run.rows);
   // The previous forward may still be reading the token buffer.
@@ -576,6 +602,8 @@ bool Executor::Forward(std::span<const Run> runs,
       return false;
     }
   }
+  for (const Run& run : runs)
+    run.cache->hia.ready = run.cache->hia.built;
   last_rows_ = rows;
   Logits(rows - logit_rows, logit_rows);
   return true;

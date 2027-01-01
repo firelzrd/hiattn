@@ -33,8 +33,8 @@ endif()
 gufo_extension_target(
   NAME gufo_muse_glimmer_hip
   SOURCES cache_adapter.cpp engine.cpp hip/device_model.cpp
-    hip/draft_model.cpp hip/drafter.cpp hip/executor.cpp hip/hia.cpp runner.cpp
-    vision/encoder.cpp
+    hip/draft_model.cpp hip/drafter.cpp hip/executor.cpp hip/hia.cpp
+    hip/kv_pool.cpp runner.cpp vision/encoder.cpp
   LINK_LIBRARIES gufo_muse_glimmer_core gufo_ext_runtime gufo_ext_core
     gufo_ext_cache gufo_ext_hip
 )
@@ -120,8 +120,8 @@ _muse_glimmer_test(output_stream)
 _muse_glimmer_test(tokenizer)
 _muse_glimmer_test(vision)
 _muse_glimmer_test(weights gufo_muse_glimmer_reference)
-foreach(name IN ITEMS projection attention hia executor session drafter
-    vision_encoder gguf_gpu)
+foreach(name IN ITEMS projection attention hia kv_pool executor session
+    drafter vision_encoder gguf_gpu)
   _muse_glimmer_test(${name}
     gufo_muse_glimmer_hip gufo_muse_glimmer_reference gufo_ext_hip)
   if(TARGET muse_glimmer_${name}_test)

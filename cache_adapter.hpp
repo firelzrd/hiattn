@@ -52,11 +52,15 @@ private:
   std::vector<std::vector<std::pair<std::size_t, std::size_t>>> loaded_;
   Metadata metadata_;
   std::vector<float> logits_;
+  /// With a budget for keys and values: rows of a restore that hold the
+  /// summaries of a pruned chunk, [global layer][chunk].
+  std::vector<std::uint8_t> summaries_;
 };
 
 /// Serves sessions to Gufo's prompt cache. A checkpoint is the keys and values
 /// of the global layers, those of the sliding layers inside the window, the
 /// last logits and the position, and with a drafter its context in the window.
+/// Of a pruned chunk its rows hold the summaries (hip/state_copy.hpp).
 /// Rows are copied, never lent.
 class CacheAdapter final : public cache::Adapter {
 public:
@@ -126,6 +130,17 @@ private:
       cache::ComponentId id) const;
   [[nodiscard]] std::vector<cache::ComponentPosition> At(
       cache::Rows rows) const;
+  /// Copies global rows that a pruned chunk may be among.
+  [[nodiscard]] cache::Completion CopyPooledOut(const Session& session,
+                                                std::uint32_t first,
+                                                std::uint32_t end,
+                                                std::span<std::byte> out,
+                                                cache::Stream& stream) const;
+  [[nodiscard]] cache::Completion CopyPooledIn(CacheSlot& slot,
+                                               std::uint32_t first,
+                                               std::uint32_t end,
+                                               std::span<const std::byte> in,
+                                               cache::Stream& stream);
   [[nodiscard]] rocm::StateRows Rows(const Session& session,
                                      cache::ComponentId id) const;
 

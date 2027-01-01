@@ -81,6 +81,7 @@ struct TileLoader<true> {
   const std::uint32_t* v_codes;
   const std::uint32_t* k_meta_ptr;
   const std::uint32_t* v_meta_ptr;
+  const std::uint32_t* map;
   std::uint32_t ring_tiles, kv_heads, kv, tid;
   std::uint32_t k_code, v_code, k_meta, v_meta;
 
@@ -90,13 +91,15 @@ struct TileLoader<true> {
         v_codes(reinterpret_cast<const std::uint32_t*>(c.v)),
         k_meta_ptr(c.k_meta),
         v_meta_ptr(c.v_meta),
+        map(c.map),
         ring_tiles(c.ring_tiles),
         kv_heads(kvh),
         kv(h),
         tid(t) {}
 
   __device__ __forceinline__ void Fetch(std::uint32_t tile) {
-    const std::size_t tb = std::size_t{tile % ring_tiles} * kv_heads + kv;
+    const std::size_t tb =
+        std::size_t{PackedTile(map, ring_tiles, tile)} * kv_heads + kv;
     k_code = k_codes[tb * 256 + tid];
     v_code = v_codes[tb * 256 + tid];
     k_meta = k_meta_ptr[tb * 64 + (tid >> 2U)];
@@ -535,6 +538,8 @@ __global__ void __launch_bounds__(kThreads)
                   std::uint32_t first_chunk) {
   const std::uint32_t kv = blockIdx.x % kv_heads;
   const std::uint32_t chunk = first_chunk + blockIdx.x / kv_heads;
+  if (Pruned(from.map, chunk))
+    return;
   const bool value = threadIdx.x >= kHeadDim;
   const std::uint32_t dim = threadIdx.x % kHeadDim;
   const auto* codes =
@@ -544,7 +549,10 @@ __global__ void __launch_bounds__(kThreads)
   for (std::uint32_t i = 0; i < kHiaChunk; ++i) {
     const std::uint32_t key = chunk * kHiaChunk + i;
     const std::size_t slot =
-        (std::size_t{key / kKeyTile} * kv_heads + kv) * kKeyTile +
+        (std::size_t{PackedTile(from.map, from.ring_tiles, key / kKeyTile)} *
+             kv_heads +
+         kv) *
+            kKeyTile +
         key % kKeyTile;
     const std::uint32_t m = meta[slot * kKvGroups + dim / kKvGroup];
     const std::uint32_t code =
@@ -575,11 +583,16 @@ __global__ void __launch_bounds__(kThreads)
   const std::uint32_t t = threadIdx.x;
   const std::uint32_t kv = blockIdx.x % kv_heads;
   const std::uint32_t chunk = first_chunk + blockIdx.x / kv_heads;
+  if (Pruned(from.map, chunk))
+    return;
   for (std::uint32_t i = t; i < kHiaChunk * kHeadDim; i += kThreads) {
     const std::uint32_t key = chunk * kHiaChunk + i / kHeadDim;
     const std::uint32_t dim = i % kHeadDim;
     const std::size_t slot =
-        (std::size_t{key / kKeyTile} * kv_heads + kv) * kKeyTile +
+        (std::size_t{PackedTile(from.map, from.ring_tiles, key / kKeyTile)} *
+             kv_heads +
+         kv) *
+            kKeyTile +
         key % kKeyTile;
     const std::uint32_t m = from.k_meta[slot * kKvGroups + dim / kKvGroup];
     const std::uint32_t code = reinterpret_cast<const std::uint32_t*>(
@@ -718,10 +731,16 @@ __global__ void __launch_bounds__(kThreads) HiaScoreKernel(HiaScores s) {
       s.q + ((std::size_t{row} * s.row_step * s.kv_heads + kv) * kShare + sub) *
                 kHeadDim;
   const std::size_t base = std::size_t{tile} * s.kv_heads + kv;
+  const std::size_t place =
+      std::size_t{PackedTile(s.keys.map, s.keys.ring_tiles, tile)} *
+          s.kv_heads +
+      kv;
+  const std::uint32_t end =
+      Pruned(s.keys.map, tile / kHiaChunkTiles) ? 0 : s.end;
   v8f score{0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F};
 #pragma unroll
   for (std::uint32_t d = 0; d < kSlices; ++d) {
-    const v16h k = LoadPackedKeys(s.keys, base * kKeyTile + sub, d);
+    const v16h k = LoadPackedKeys(s.keys, place * kKeyTile + sub, d);
     score =
         __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(k, Load(q + d * 16), score);
   }
@@ -733,7 +752,7 @@ __global__ void __launch_bounds__(kThreads) HiaScoreKernel(HiaScores s) {
   for (std::uint32_t l = 0; l < 8; ++l) {
     if (s.bias != nullptr)
       score[l] += s.bias[base * kKeyTile + 2 * l + half];
-    else if (tile * kKeyTile + 2 * l + half >= s.end)
+    else if (tile * kKeyTile + 2 * l + half >= end)
       score[l] = -1e30F;
     top = fmaxf(top, score[l]);
   }
@@ -794,12 +813,13 @@ __global__ void __launch_bounds__(kThreads)
 
 /// Block (kv head): the `count` units of the largest mass in ascending order,
 /// ties in 1/32 octave going to the lower unit. With `open`, a unit is a tile
-/// of those chunks, and the tile's own index is stored.
+/// of those chunks, and the tile's own index is stored. Units of the chunks
+/// that `map` calls pruned come last.
 __global__ void __launch_bounds__(kThreads)
     HiaPickKernel(const float* mass, std::uint32_t stride, std::uint32_t units,
                   std::uint32_t count, const std::uint32_t* open,
                   std::uint32_t open_stride, std::uint32_t* out,
-                  std::uint32_t out_stride) {
+                  std::uint32_t out_stride, const std::uint32_t* map) {
   constexpr std::uint32_t kBins = 1024;
   __shared__ std::uint32_t bins[kBins];
   __shared__ std::uint32_t above[kThreads + 1], equal[kThreads + 1];
@@ -808,8 +828,13 @@ __global__ void __launch_bounds__(kThreads)
   const float* m = mass + std::size_t{kv} * stride;
   const auto bin = [&](std::uint32_t i) {
     const float x = __builtin_amdgcn_logf(fmaxf(m[i], 1e-30F));
-    return static_cast<std::uint32_t>(
+    const auto usual = static_cast<std::uint32_t>(
         fminf(fmaxf((x + 24.0F) * 32.0F, 0.0F), kBins - 1.0F));
+    if (map == nullptr)
+      return usual;
+    const std::uint32_t chunk =
+        open == nullptr ? i : open[kv * open_stride + i / kHiaChunkTiles];
+    return Pruned(map, chunk) ? 0U : max(usual, 1U);
   };
   for (std::uint32_t i = threadIdx.x; i < kBins; i += kThreads)
     bins[i] = 0;
@@ -863,7 +888,7 @@ __global__ void __launch_bounds__(kThreads)
 __global__ void __launch_bounds__(kThreads)
     HiaBiasKernel(const std::uint32_t* read, std::uint32_t tiles, float* bias,
                   std::uint32_t stride, std::uint32_t chunks,
-                  std::uint32_t kv_heads) {
+                  std::uint32_t kv_heads, const std::uint32_t* map) {
   const std::uint32_t task = blockIdx.x * kThreads + threadIdx.x;
   if (task >= stride * kv_heads)
     return;
@@ -883,11 +908,41 @@ __global__ void __launch_bounds__(kThreads)
       high = mid;
   }
   std::uint32_t left = kHiaChunkTiles;
+  // The readers skip the tiles of a pruned chunk, listed or not.
+  if (Pruned(map, chunk))
+    low = tiles;
   for (; low < tiles && ids[low] < (chunk + 1) * kHiaChunkTiles; ++low)
     --left;
   bias[task] = left == 0
                    ? -1e30F
                    : __builtin_amdgcn_logf(static_cast<float>(left * kKeyTile));
+}
+
+/// Counts the opening of the blocks that a chunk of `open` belongs to.
+__global__ void __launch_bounds__(kThreads)
+    HiaCountKernel(const std::uint32_t* open, std::uint32_t count,
+                   std::uint32_t kv_heads, std::uint32_t blocks,
+                   std::uint32_t* seen, std::uint32_t* last, std::uint32_t now,
+                   bool prompt) {
+  const std::uint32_t block = blockIdx.x * kThreads + threadIdx.x;
+  if (block >= blocks)
+    return;
+  for (std::uint32_t kv = 0; kv < kv_heads; ++kv) {
+    const std::uint32_t* ids = open + std::size_t{kv} * count;
+    std::uint32_t low = 0, high = count;
+    while (low < high) {
+      const std::uint32_t mid = (low + high) / 2;
+      if (ids[mid] < block * kKvBlockChunks)
+        low = mid + 1;
+      else
+        high = mid;
+    }
+    if (low == count || ids[low] >= (block + 1) * kKvBlockChunks)
+      continue;
+    seen[block] = prompt ? max(seen[block], 1U) : seen[block] + 1;
+    last[block] = now;
+    return;
+  }
 }
 
 /// PartialSharedKernel over the tiles of a list: the means (kPacked false),
@@ -951,7 +1006,7 @@ __global__ void __launch_bounds__(kThreads, 2)
       continue;
     if constexpr (kPacked) {
       const std::uint32_t first = tile_of(i) * kKeyTile;
-      if (first < to)
+      if (first < to && !Pruned(a.cache.map, first / kHiaChunk))
         AttendTile(s_k[stage], s_v[stage], query, &st, first, 0, to);
     } else {
       AttendTile<true>(s_k[stage], s_v[stage], query, &st, 0, 0, kKeyTile,
@@ -1017,7 +1072,18 @@ struct HiaWish {
   std::uint32_t open, tiles;
   std::uint32_t* read;
   float* bias;
+  bool prompt;
 };
+
+/// What there is of `open` chunks and of the `tiles` read of them: a text with
+/// pruned chunks may be shorter than HIA's usual start.
+std::uint32_t Opened(const HiaCache& cache, std::uint32_t open) {
+  return std::min(open, cache.chunks);
+}
+std::uint32_t Listed(const HiaCache& cache, std::uint32_t open,
+                     std::uint32_t tiles) {
+  return std::min(tiles, Opened(cache, open) * kHiaChunkTiles);
+}
 
 constexpr std::uint32_t Blocks(std::uint32_t tasks, std::uint32_t each) {
   return (tasks + each - 1) / each;
@@ -1027,11 +1093,8 @@ void HiaBuild(const AttentionArgs& a, const HiaCache& cache,
               const HiaLayer& layer, hipStream_t stream) {
   if (cache.chunks <= cache.old_chunks)
     return;
-  const std::uint32_t added = (cache.chunks - cache.old_chunks) * a.kv_heads;
-  HiaMeanKernel<<<added, kThreads, 0, stream>>>(a.cache, layer.means,
-                                                a.kv_heads, cache.old_chunks);
-  HiaSubKernel<<<added, kThreads, 0, stream>>>(
-      a.cache, layer.subs, layer.sub_bias, a.kv_heads, cache.old_chunks);
+  HiaSummarize(a.cache, layer, a.kv_heads, cache.old_chunks, cache.chunks,
+               stream);
 }
 
 void HiaPick(const AttentionArgs& a, const HiaCache& cache,
@@ -1046,6 +1109,7 @@ void HiaPick(const AttentionArgs& a, const HiaCache& cache,
   float* const z = scratch + room.z;
   float* const mass = scratch + room.mass;
   auto* const open = reinterpret_cast<std::uint32_t*>(scratch + room.open);
+  const std::uint32_t* const map = cache.pruned != 0 ? a.cache.map : nullptr;
   const std::uint32_t queries = w.rows * kShare * heads;
   HiaScores s{.q = w.q,
               .keys = a.cache,
@@ -1080,7 +1144,7 @@ void HiaPick(const AttentionArgs& a, const HiaCache& cache,
   HiaMassKernel<<<Blocks(chunks * heads, kThreads), kThreads, 0, stream>>>(
       x, stride, chunks, w.rows, heads, z, w.decay, mass);
   HiaPickKernel<<<heads, kThreads, 0, stream>>>(mass, stride, chunks, w.open,
-                                                nullptr, 0, open, w.open);
+                                                nullptr, 0, open, w.open, map);
   s.keys = a.cache;
   s.bias = nullptr;
   s.open = open;
@@ -1092,10 +1156,16 @@ void HiaPick(const AttentionArgs& a, const HiaCache& cache,
                                                    z, false);
   HiaMassKernel<<<Blocks(s.tiles * heads, kThreads), kThreads, 0, stream>>>(
       x, stride, s.tiles, w.rows, heads, z, w.decay, mass);
-  HiaPickKernel<<<heads, kThreads, 0, stream>>>(mass, stride, s.tiles, w.tiles,
-                                                open, w.open, w.read, w.tiles);
+  HiaPickKernel<<<heads, kThreads, 0, stream>>>(
+      mass, stride, s.tiles, w.tiles, open, w.open, w.read, w.tiles, map);
   HiaBiasKernel<<<Blocks(slots * heads, kThreads), kThreads, 0, stream>>>(
-      w.read, w.tiles, w.bias, slots, chunks, heads);
+      w.read, w.tiles, w.bias, slots, chunks, heads, map);
+  if (layer.seen != nullptr) {
+    const std::uint32_t blocks = Blocks(chunks, kKvBlockChunks);
+    HiaCountKernel<<<Blocks(blocks, kThreads), kThreads, 0, stream>>>(
+        open, w.open, heads, blocks, layer.seen, layer.last, cache.now,
+        w.prompt);
+  }
   CheckLaunch("HiaPick");
 }
 
@@ -1170,7 +1240,7 @@ __global__ void __launch_bounds__(kThreads, 2)
       loader.Fetch(tile_of(i + 2));
     __builtin_amdgcn_sched_barrier(0);
     const std::uint32_t first = tile_of(i) * kKeyTile;
-    if (live && first < to)
+    if (live && first < to && !Pruned(a.cache.map, first / kHiaChunk))
       AttendTile(s_k[stage], s_v[stage], query, &st, first, 0, to);
   }
   if (!live)
@@ -1198,6 +1268,19 @@ std::size_t HiaScratchFloats(std::uint32_t kv_heads, std::uint32_t max_keys,
   return HiaRoom(kv_heads, slots, pieces).floats;
 }
 
+void HiaSummarize(const KvView& cache, const HiaLayer& layer,
+                  std::uint32_t kv_heads, std::uint32_t from, std::uint32_t to,
+                  hipStream_t stream) {
+  if (to <= from)
+    return;
+  const std::uint32_t added = (to - from) * kv_heads;
+  HiaMeanKernel<<<added, kThreads, 0, stream>>>(cache, layer.means, kv_heads,
+                                                from);
+  HiaSubKernel<<<added, kThreads, 0, stream>>>(cache, layer.subs,
+                                               layer.sub_bias, kv_heads, from);
+  CheckLaunch("HiaSummarize");
+}
+
 void HiaChoose(const AttentionArgs& a, const HiaCache& cache,
                const HiaLayer& layer, float* scratch, hipStream_t stream) {
   HiaBuild(a, cache, layer, stream);
@@ -1207,10 +1290,11 @@ void HiaChoose(const AttentionArgs& a, const HiaCache& cache,
            .rows = a.rows,
            .row_step = 1,
            .decay = 0.7F,
-           .open = Hia().open,
-           .tiles = Hia().tiles,
+           .open = Opened(cache, Hia().open),
+           .tiles = Listed(cache, Hia().open, Hia().tiles),
            .read = layer.read,
-           .bias = layer.bias},
+           .bias = layer.bias,
+           .prompt = false},
           scratch, stream);
 }
 
@@ -1222,6 +1306,7 @@ void HiaPrompt(const AttentionArgs& a, const HiaCache& cache,
   auto* const read = reinterpret_cast<std::uint32_t*>(scratch + room.read);
   float* const bias = scratch + room.bias;
   HiaBuild(a, cache, layer, stream);
+  const std::uint32_t listed = Listed(cache, o.prompt_open, o.prompt_tiles);
   for (std::uint32_t first = 0; first < a.rows; first += kHiaPiece) {
     const std::uint32_t rows = std::min(kHiaPiece, a.rows - first);
     const std::uint32_t step = Blocks(rows, kMaxGemvRows);
@@ -1231,22 +1316,23 @@ void HiaPrompt(const AttentionArgs& a, const HiaCache& cache,
              .rows = Blocks(rows, step),
              .row_step = step,
              .decay = 1.0F,
-             .open = o.prompt_open,
-             .tiles = o.prompt_tiles,
-             .read = read + list * o.prompt_tiles,
-             .bias = bias + list * slots},
+             .open = Opened(cache, o.prompt_open),
+             .tiles = listed,
+             .read = read + list * listed,
+             .bias = bias + list * slots,
+             .prompt = true},
             scratch, stream);
   }
   const std::uint32_t row_blocks = (a.rows + kWaves - 1) / kWaves;
   HiaWholeKernel<<<row_blocks * a.kv_heads, kThreads, 0, stream>>>(
-      a, layer, read, bias, o.prompt_tiles, cache.chunks, slots);
+      a, layer, read, bias, listed, cache.chunks, slots);
   CheckLaunch("HiaPrompt");
 }
 
 void HiaAttention(const AttentionArgs& a, const HiaCache& cache,
                   const HiaLayer& layer, hipStream_t stream) {
   const std::uint32_t tail = cache.chunks * kHiaChunkTiles;
-  const std::uint32_t listed = Hia().tiles;
+  const std::uint32_t listed = Listed(cache, Hia().open, Hia().tiles);
   const std::uint32_t tiles =
       listed + (a.first_position + a.rows - 1) / kKeyTile + 1 - tail;
   const std::uint32_t means = (cache.chunks + kKeyTile - 1) / kKeyTile;

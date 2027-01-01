@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -39,6 +40,12 @@ struct Session {
 struct EngineOptions {
   std::uint32_t max_context{0};
   std::uint32_t pass_rows{2048};  ///< Most tokens of one prefill pass.
+  /// Memory for the global layers' keys and values of all sessions, which are
+  /// pruned when it is used up. 0: each session takes that of its context.
+  /// Nothing: with Meta's INT4 on an integrated GPU, whatever `kv_room` leaves
+  /// once the engine has its memory; otherwise 0.
+  std::optional<std::size_t> kv_budget{0};
+  rocm::KvPool::Room kv_room{rocm::MeasureKvRoom};
 };
 
 /// The language model and its sessions' forwards. Prefill and decode have
@@ -120,6 +127,10 @@ public:
   [[nodiscard]] std::size_t SessionBytes() const {
     return prefill_.CacheBytes(options_.max_context);
   }
+  /// Null without a budget.
+  [[nodiscard]] rocm::KvPool* pool() const { return pool_.get(); }
+  /// Bytes of a budget that one session cannot do without.
+  [[nodiscard]] std::size_t LeastKvBytes() const;
   [[nodiscard]] std::uint32_t RingRows() const {
     return prefill_.RingRows(options_.max_context);
   }
@@ -130,6 +141,7 @@ private:
   std::unique_ptr<rocm::DeviceModel> model_;
   std::unique_ptr<rocm::DraftModel> draft_;
   EngineOptions options_;
+  std::shared_ptr<rocm::KvPool> pool_;  ///< with a budget
   rocm::Executor prefill_, decode_;
   std::unique_ptr<rocm::Drafter> drafter_;
   std::vector<float> rows_;

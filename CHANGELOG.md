@@ -11,6 +11,13 @@ Notable user-facing changes are recorded here. Versions follow `version` in
   with the drafter takes 16.9 GiB of memory there at its peak instead of 29.1,
   as pages copied to the GPU are released.
 
+* **memory:** on integrated GPUs the global layers' keys and values of all
+  sessions take memory as texts grow, up to what is free. After that, the text
+  least likely to be read again is kept as summaries only
+  ([docs/HIA.md](docs/HIA.md#a-budget-for-the-kv-cache)).
+  `MUSE_GLIMMER_KV_BUDGET=GIB` sets the limit, also on discrete GPUs, where it
+  is off by default; `0` turns it off.
+
 * **attention:** HIA for long contexts, on by default; `MUSE_GLIMMER_HIA=0` and
   `MUSE_GLIMMER_HIA_PROMPT=0` turn it off ([docs/HIA.md](docs/HIA.md)). It makes
   decoding and prompts faster and is an approximation: replies differ from full

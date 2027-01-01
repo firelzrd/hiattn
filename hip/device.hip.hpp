@@ -11,6 +11,7 @@
 #include <stdexcept>
 #include <string>
 
+#include "hip/layers.hpp"
 #include "hip/packed_gemv.hpp"
 
 namespace gufo::models::muse_glimmer::rocm {
@@ -119,6 +120,24 @@ struct Parts {
   };
   Part at[kMaxProjections];
 };
+/// Where a tile of packed keys lies: KvView::map and ring_tiles.
+__device__ __forceinline__ std::uint32_t PackedTile(const std::uint32_t* map,
+                                                    std::uint32_t ring_tiles,
+                                                    std::uint32_t tile) {
+  if (map == nullptr)
+    return tile % ring_tiles;
+  constexpr std::uint32_t kPlace = (1U << kKvPrunedShift) - 1;
+  return (map[tile / kKvBlockTiles] & kPlace) * kKvBlockTiles +
+         tile % kKvBlockTiles;
+}
+/// Whether only the summaries are left of a chunk of 64 keys.
+__device__ __forceinline__ bool Pruned(const std::uint32_t* map,
+                                       std::uint32_t chunk) {
+  return map != nullptr && (map[chunk / kKvBlockChunks] >>
+                                (kKvPrunedShift + chunk % kKvBlockChunks) &
+                            1U) != 0;
+}
+
 /// One group of rows of one matrix.
 struct PartRows {
   const uint4* codes;           ///< [cols / 256][tall][8]

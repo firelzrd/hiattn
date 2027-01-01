@@ -89,6 +89,13 @@ inline constexpr std::uint32_t kKeyTile = 16;
 inline constexpr std::uint32_t kKvGroup = 32;
 inline constexpr std::uint32_t kKvGroups = kHeadDim / kKvGroup;
 
+/// With a budget for the packed rows (hip/kv_pool.hpp) blocks of 32 tiles lie
+/// anywhere in a pool, and chunks of 64 keys may be pruned to their summaries.
+inline constexpr std::uint32_t kKvBlockTiles = 32;
+inline constexpr std::uint32_t kKvBlockRows = kKvBlockTiles * kKeyTile;
+inline constexpr std::uint32_t kKvBlockChunks = 8;
+inline constexpr std::uint32_t kKvPrunedShift = 24;
+
 /// One session's keys and values of one layer. Every slot must hold finite
 /// values, written or not.
 struct KvView {
@@ -98,6 +105,10 @@ struct KvView {
   std::uint32_t* k_meta{nullptr};
   std::uint32_t* v_meta{nullptr};
   bool packed{false};
+  /// Packed, with a budget: for each block of tiles its place in the pool, and
+  /// from bit kKvPrunedShift on which of its chunks are pruned. Place 0 holds
+  /// zeros. Null: tile % ring_tiles.
+  const std::uint32_t* map{nullptr};
 };
 
 /// Normalizes, scales and rotates the projected rows at consecutive

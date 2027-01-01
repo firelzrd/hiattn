@@ -307,7 +307,8 @@ __global__ void __launch_bounds__(kThreads) PrepareKernel(PrepareArgs a) {
   const std::uint32_t lane = threadIdx.x % kLanes;
   const std::uint32_t heads = a.heads;
   const std::uint32_t position = a.first_position + row;
-  const std::size_t tile = position / kKeyTile % a.cache.ring_tiles;
+  const std::size_t tile =
+      PackedTile(a.cache.map, a.cache.ring_tiles, position / kKeyTile);
   const std::uint32_t slot = position % kKeyTile;
   // Rotary pairs (l, l + 64) and (l + 32, l + 96), or with interleaved_rope
   // components (2p, 2p + 1): lane l holds component l + 32 e, whose pair is p =

@@ -13,6 +13,7 @@
 #include "hip/device_model.hpp"
 #include "hip/draft_model.hpp"
 #include "hip/hia.hpp"
+#include "hip/kv_pool.hpp"
 #include "hip/layers.hpp"
 
 namespace gufo::models::muse_glimmer::rocm {
@@ -38,6 +39,9 @@ struct KvCache {
   std::size_t bytes{0};
   void* allocation{nullptr};
   HiaCache hia;
+  /// The rows of the global layers, when there is a budget for them; not part
+  /// of `bytes`.
+  std::unique_ptr<KvBlocks> blocks;
 };
 
 /// Runs the language model on one stream. Scratch is shared by every cache;
@@ -46,10 +50,12 @@ class Executor {
 public:
   /// `max_rows` bounds one Forward, and `max_context` every cache. With
   /// `draft`, every Forward also computes the drafter's context at its
-  /// positions. Throws std::runtime_error when device memory runs out.
+  /// positions. With `pool`, caches take the rows of their global layers from
+  /// it. Throws std::runtime_error when device memory runs out.
   Executor(const DeviceModel& model, std::uint32_t max_rows,
            std::uint32_t max_logit_rows, std::uint32_t max_context,
-           const DraftModel* draft = nullptr);
+           const DraftModel* draft = nullptr,
+           std::shared_ptr<KvPool> pool = nullptr);
   ~Executor();
   Executor(const Executor&) = delete;
   Executor& operator=(const Executor&) = delete;
@@ -118,6 +124,7 @@ private:
 
   const DeviceModel& model_;
   const DraftModel* draft_;
+  std::shared_ptr<KvPool> pool_;
   Tap tap_;
   std::uint32_t max_rows_, max_logit_rows_, max_context_;
   std::uint32_t last_rows_{0}, last_logit_rows_{0};

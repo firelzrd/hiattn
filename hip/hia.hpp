@@ -65,6 +65,10 @@ struct HiaLayer {
   float* sub_bias{nullptr};      ///< [chunk][kv_head][16] log2 of their keys
   float* bias{nullptr};          ///< [kv_head][chunk] log2 of the keys left
   std::uint32_t* read{nullptr};  ///< [kv_head][tiles], ascending
+  /// With a budget, per block of the text: how often decoding opened one of its
+  /// chunks, where prompts count once at most, and when that was last.
+  std::uint32_t* seen{nullptr};
+  std::uint32_t* last{nullptr};
 };
 
 struct HiaCache {
@@ -73,7 +77,7 @@ struct HiaCache {
   HiaCache(const HiaCache&) = delete;
   HiaCache& operator=(const HiaCache&) = delete;
   /// Forgets everything; the cache may hold another text.
-  void Reset() { chunks = built = step = next = last = 0; }
+  void Reset() { chunks = built = ready = step = next = last = 0; }
   /// Called once per forward, before its first layer.
   void Begin(std::uint32_t first_position, std::uint32_t rows);
 
@@ -82,11 +86,18 @@ struct HiaCache {
   std::uint32_t chunks{0};      ///< chunks the choice covers; 0: not in use
   std::uint32_t built{0};       ///< chunks whose means exist after this forward
   std::uint32_t old_chunks{0};  ///< and before it
+  std::uint32_t ready{0};       ///< chunks whose means exist in all layers
+  std::uint32_t pruned{0};      ///< chunks without rows, summed over layers
+  std::uint32_t now{0};         ///< the time of an opening
   std::uint32_t step{0};
   std::uint32_t last{0}, next{0};  ///< positions the last forward wrote
   bool choose{false};
 };
 
+/// Makes the means of chunks [from, to), but not of pruned ones.
+void HiaSummarize(const KvView& cache, const HiaLayer& layer,
+                  std::uint32_t kv_heads, std::uint32_t from, std::uint32_t to,
+                  hipStream_t stream);
 /// Device memory for choosing, shared by all caches.
 [[nodiscard]] std::size_t HiaScratchFloats(std::uint32_t kv_heads,
                                            std::uint32_t max_keys,
