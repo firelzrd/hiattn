@@ -67,31 +67,53 @@
         return z;
     }
     size_t hia_fixed_bytes() const {              // the work space; K / V in RAM: the pool and the fewest pages
-        return (size_t)0.25e9 + (hia_ram_want() ? ((size_t)hia_pool_mb_() << 20) + (size_t)2 * (HIA_KEEP + 1) * hia_grp_bytes() : 0);
+        return (size_t)0.25e9 + (hia_ram_want() ? hia_spare_bytes() + hia_edges() * HIA_PGB : 0);
     }
     // what hia_alloc will take, for the choice of the prefill chunk before it
     size_t hia_later_bytes() const {
         if (!hia_want()) return 0;
-        const size_t chunks = POOL / HA_CHUNK + 1, per = ha_subs() * 136 + 512;
+        const size_t chunks = POOL / HA_CHUNK + 1, per = (hia_ram ? 0 : ha_subs() * 136) + 512;
         return (size_t)0.25e9 + (hia_nfull_() + (dr_on ? 1 : 0)) * nkvA() * chunks * per +
-               (hia_ram ? ((size_t)hia_pool_mb_() << 20) + (hia_nfull_() + 1) * nkvA() * chunks * (1 + HA_CHUNK / HA_CLUSTER) * 4 : 0);
+               (hia_ram ? (hia_nfull_() + 1) * nkvA() * chunks * (1 + HA_CHUNK / HA_CLUSTER) * 4 : 0);
     }
-    // ---- INK_HIA_RAM=1: K / V of the full applications partly in RAM. Every head's rows are one range of addresses as before,
-    // in pages of HIA_PGR rows; the newest pages are in VRAM, and when the VRAM for them (INK_HIA_VRAM MiB; default: what the
-    // rest leaves) is used up, the oldest move to RAM, values first. Chosen chunks and clusters that are in RAM are copied
-    // into a pool in VRAM (INK_HIA_POOL MiB; HIATTN_POOL_BITS=4: in 4 bits) and read there.
+    // ---- K / V of the full applications partly in RAM (INK_HIA_RAM; not given: when the contexts asked for do not fit in
+    // VRAM). Every head's rows are one range of addresses as before, in pages of HIA_PGR rows. When the VRAM for them
+    // (INK_HIA_VRAM MiB; default: what the rest leaves) is used up, the pages that are likely to be read least move to RAM
+    // (pg_worth; without reads so far: values first, the oldest first), and a page in RAM that is read more changes places.
+    // Chosen chunks and clusters that are in RAM are copied into a pool in VRAM (INK_HIA_POOL MiB; as they are, or
+    // in 4 bits with HIATTN_POOL_BITS=4) and read there. The pool is made when more than HIA_FEW pages have moved (those are read
+    // from RAM directly): nothing changes as long as VRAM holds all.
+    // The summaries of chunks, the drafter's global layer and the slots' rings (lazy) take their VRAM from the same pages,
+    // as rows are used; they never go to RAM.
     // Slots may share a page; a page is freed when no slot reaches into it.
     static constexpr int HIA_PGR = 8192, HIA_KEEP = 4;
     static constexpr size_t HIA_PGB = (size_t)HIA_PGR * HD * 2;
     static_assert(HIA_PGB == (size_t)2 << 20);
-    static bool hia_ram_asked() {
-        static const bool on = getenv("INK_HIA_RAM") && atoi(getenv("INK_HIA_RAM"));
-        return on && hia_want();
+    bool hia_ram_on = false;                      // hia_ram_choose
+    bool hia_ram_want() const { return hia_ram_on; }
+    int hia_pool_mb_() const {
+        static const int n = getenv("INK_HIA_POOL") ? std::max(64, atoi(getenv("INK_HIA_POOL"))) : 0;
+        return n ? n : nkvA() < NKV ? 2048 : 1024;
     }
-    bool hia_ram_want() const { return hia_ram_asked() && nkvA() && !lazy && !(tpc && tpc->per_dev[dev] > 1); }
-    static int hia_pool_mb_() {
-        static const int n = getenv("INK_HIA_POOL") ? std::max(64, atoi(getenv("INK_HIA_POOL"))) : 2048;
-        return n;
+    // INK_HIA_RAM: 0 never, 1 always, not given: when the rows asked for do not fit in VRAM and RAM can hold some
+    bool hia_ram_short() {
+        static const int mode = getenv("INK_HIA_RAM") && *getenv("INK_HIA_RAM") ? atoi(getenv("INK_HIA_RAM")) != 0 : -1;
+        hia_ram_on = false;
+        if (!mode || !hia_want() || !ha_ranks_sub() || !nkvA() || (tpc && tpc->per_dev[dev] > 1) || !qe_vmm::supported(dev)) return false;
+        if (mode == 1) return true;
+        const size_t ring_b = (size_t)(NAPP - 8) * 2 * NKV * RING * HD * 2 + (size_t)NAPP * 6 * (KVD + H) * 4;
+        const size_t want = o.pool > 0 ? o.pool : (size_t)S * o.max_ctx;
+        const size_t need = fixed_bytes(dr_on) + batch_row_bytes() + srv_graph_room() + (size_t)0.7e9 + (S - 1) * ring_b + want * ctx_tok_bytes(dr_on);
+        return need > dev_free_() && hia_host_rows() >= 4 * HIA_PGR;
+    }
+    size_t hia_least_bytes() const { return (size_t)2 * (HIA_KEEP + 1) * hia_grp_bytes(); }
+    size_t hia_spare_bytes() const { return ((size_t)hia_pool_mb_() << 20) + hia_least_bytes(); }   // what a pool too long for VRAM must leave
+    // VRAM per row besides K / V: taken from the pages as rows are used / allocated at the load
+    size_t hia_aux_row() const {
+        return (hia_nfull_() + (dr_on ? 1 : 0)) * nkvA() * ha_subs() * 136 / HA_CHUNK + (dr_on ? (size_t)2 * NKV * HD : 0);
+    }
+    size_t hia_load_row() const {
+        return (hia_nfull_() + (dr_on ? 1 : 0)) * nkvA() * (512 + 4 * (1 + HA_CHUNK / HA_CLUSTER)) / HA_CHUNK + 1 + (dr_on ? (size_t)2 * NKV * 4 : 0);
     }
     size_t hia_nfull_() const {
         size_t n = 0;
@@ -110,9 +132,51 @@
     std::vector<long long> hia_ran;               // [slot] the step it last ran in
     long long hia_now = 0;
     cudaEvent_t hia_pev = nullptr;                // the last use of the pool by a prompt's stream
-    int pg_room = 0;                              // pages of K and of V that fit in VRAM together
+    size_t pg_nv = 0, pg_nh = 0;                  // pages that exist in VRAM and in RAM
+    size_t pg_aux = 0, pg_ring = 0;               // of those in VRAM: for hia_aux, for the slots' rings
+    size_t pg_pool = 0;                           // pages the pool has taken
+    int pg_nram = 0;                              // entries of pg_is in RAM
+    bool hia_opened = false;                      // K / V have been in RAM: the pool is made (or there is no room for it)
+    // ranges whose pages are mapped as rows are used: [head][rows] of `chunk` bytes per HA_CHUNK rows
+    struct HiaAux {
+        qe_vmm::Range R;
+        size_t stride, chunk;                     // bytes of a head, of HA_CHUNK rows
+        int heads;
+        std::vector<int> users;                   // [chunk] pages of rows that need it
+    };
+    std::vector<HiaAux> hia_aux;
+    std::vector<char> aux_has;                    // [page] hia_aux covers its rows
     // the depth up to which nothing is in RAM: attention over all keys is hopeless past it
-    int hia_vram_rows() const { return hia_ram ? std::max(0, pg_room * HIA_PGR - std::max(ch, (int)MROW) - REL) : INT_MAX; }
+    int hia_vram_rows() const {
+        if (!hia_ram) return INT_MAX;
+        const size_t per = 2 * hia_grp_bytes() + HIA_PGR * hia_aux_row();
+        return std::max(0, (int)((pg_nv - pg_ring) * HIA_PGB / per) * HIA_PGR - std::max(ch, (int)MROW) - REL);
+    }
+    // rows whose K / V and index VRAM holds with nb ring sets (-1: those of now), if the pool gives its VRAM back
+    // less a page for every slot, which is used in part
+    int hia_vram_fit(int nb) const {
+        if (!hia_ram) return POOL;
+        const size_t ring = nb < 0 || !lazy ? pg_ring : nb * lz_ringb / HIA_PGB, have = pg_nv + pg_pool;
+        const size_t per = 2 * hia_grp_bytes() + HIA_PGR * hia_aux_row(), edge = hia_edges();
+        return have > ring + edge ? (int)std::min<size_t>(POOL, (size_t)std::max<long long>(0, (long long)((have - ring - edge) * HIA_PGB / per) + HIA_FEW / 2 - std::max(1, nb < 0 ? lz_nback() : nb)) * HIA_PGR) : 0;
+    }
+    // rows whose index VRAM holds with nb ring sets, next to the pool and the fewest pages of K / V
+    int hia_index_fit(int nb) const {
+        const size_t gone = nb * lz_ringb + hia_spare_bytes() + hia_edges() * HIA_PGB, have = (pg_nv + pg_pool) * HIA_PGB;
+        return have > gone ? (int)std::min<size_t>(POOL, (have - gone) / hia_aux_row() / HIA_PGR * HIA_PGR) : 0;
+    }
+    size_t hia_edges() const { return ((hia_nfull_() + 1) * nkvA() + 2 * NKV) * 2; }   // pages of the index that are used in part
+    size_t pg_kv() const { return pg_nv - pg_aux - pg_ring; }   // pages in VRAM that K / V can have
+    // the steps' reads of a page, halved every HIA_WIN steps; a prompt counts as one read
+    static constexpr int HIA_WIN = 32, HIA_FEW = 4;
+    std::vector<float> pg_heat[2];                // [K, V][page]
+    unsigned *pg_reads = nullptr, *pg_hreads = nullptr;   // counted since the last look [K, V][page]: on the device, its copy
+    int pg_steps = 0, pg_since = 0;               // steps since then, since the last trade
+    int hia_nrows = 0;                            // rows of the step or chunk about to run (0: not known)
+    bool pg_prompt = true;                        // what runs is a prompt
+    long long pg_swaps = 0;
+    // what the page saves while it is in VRAM: rows per window that need not come from RAM
+    double pg_worth(int k, int r) const { return (double)pg_heat[k][r] * ha_pool_item(k); }
     size_t pg_at(int h, int r) const { return (size_t)h * (POOL / HIA_PGR) + r; }
     void pg_map(CUdeviceptr at, unsigned long long h) {
         CUmemAccessDesc x = {};
@@ -126,6 +190,7 @@
         p.location = {host ? CU_MEM_LOCATION_TYPE_HOST_NUMA : CU_MEM_LOCATION_TYPE_DEVICE, host ? 0 : dev};
         CUmemGenericAllocationHandle h = 0;
         ICHECK(cuMemCreate(&h, HIA_PGB, &p, 0) == CUDA_SUCCESS, "INK_HIA_RAM: no %s for a page of K / V", host ? "RAM" : "VRAM");
+        (host ? pg_nh : pg_nv)++;
         return (unsigned long long)h;
     }
     // what the maps of the pool say of a slot's cells [from, slim): -2 where the cache is in VRAM, -1 where a part of the item
@@ -178,6 +243,7 @@
             pg_map(at, R.ch[c] = fresh[i]);
         }
         pg_is[k][r] = host ? 2 : 1;
+        pg_nram += host ? 1 : -1;
         hia_home_page(k, r);
     }
     void pg_free(int r) {
@@ -192,33 +258,161 @@
                 }
             const bool ram = pg_is[k][r] == 2;
             pg_is[k][r] = 0;
+            pg_heat[k][r] = 0;
+            pg_nram -= ram;
             if (ram) hia_home_page(k, r);
         }
         pg_kept[r] = false;
+        aux_free(r);
     }
     int pg_end(int sl) const { return hia_ext[sl] ? (sbase[sl] + hia_ext[sl] - 1) / HIA_PGR : -1; }   // the last page of a slot
-    // one page more of VRAM: the oldest values, then the oldest keys of the slot that holds most of it (slots that have not
-    // run for long first); the last HIA_KEEP pages of a slot and the pages next to `at` stay as long as there are others
+    // the counted reads go into the pages' heat (nothing may be running)
+    void pg_look(bool prompt) {
+        if (!pg_reads) return;
+        const int n = POOL / HIA_PGR;
+        const float keep = exp2f(-(float)pg_steps / HIA_WIN);
+        CU(cudaMemcpy(pg_hreads, pg_reads, 2 * n * sizeof(unsigned), cudaMemcpyDeviceToHost));
+        CU(cudaMemsetAsync(pg_reads, 0, 2 * n * sizeof(unsigned), st));
+        for (int i = 0; i < 2 * n; i++) {
+            float& x = pg_heat[i / n][i % n];
+            x = prompt ? std::max(x, pg_hreads[i] ? 1.f : 0.f) : x * keep + pg_hreads[i];
+        }
+        pg_steps = 0;
+    }
+    // a step or a part of a prompt is about to run: their reads are counted apart
+    void hia_tick(bool prompt, int rows) {
+        hia_nrows = std::max(rows, (int)MROW);
+        if (!hia_pool) return;
+        if (prompt != pg_prompt && (pg_prompt || pg_steps)) {
+            CU(cudaDeviceSynchronize());
+            pg_look(pg_prompt);
+        }
+        pg_prompt = prompt;
+        if (!prompt) pg_steps++, pg_since++;
+    }
+    // pages of slot sl in RAM that are read more than pages in VRAM change places with them, if that saves more transfer
+    // in the next windows than it costs
+    void pg_trade(int sl) {
+        for (int t = 0; t < 2; t++) {
+            int in[2] = {-1, -1}, out[2] = {-1, -1};
+            double most = 0, least = 1e30;
+            for (int k = 1; k >= 0; k--)
+                for (int s = 0; s < S; s++)
+                    for (int r = sbase[s] / HIA_PGR; hia_ext[s] && r <= pg_end(s) - HIA_KEEP; r++) {
+                        const double w = pg_worth(k, r);
+                        if (pg_is[k][r] == 2 && s == sl && w > most) most = w, in[0] = k, in[1] = r;
+                        if (pg_is[k][r] == 1 && w < least) least = w, out[0] = k, out[1] = r;
+                    }
+            // rows x 256 bytes, 4 windows, about half of the reads from RAM miss the pool; a trade moves two pages; nearly equal pages stay
+            if (in[1] < 0 || out[1] < 0 || most < 1.25 * least || (most - least) * 256 * 4 / 2 < 2. * pg_group() * HIA_PGB) return;
+            pg_move(out[0], out[1], true);
+            pg_move(in[0], in[1], false);
+            pg_swaps++;
+            static const bool tell = getenv("INK_PROF") != nullptr;
+            if (tell) fprintf(stderr, "[ink] trade %lld: %c page %d (%.0f rows read) to RAM, %c page %d (%.0f) back\n", pg_swaps, "KV"[out[0]], out[1], least, "KV"[in[0]], in[1], most);
+        }
+    }
+    // one page more of VRAM: of the slots that have not run for long, else of any: the page that is worth least (values before
+    // keys, the oldest first; equal: of the slot that holds most of the VRAM); the last HIA_KEEP pages of a slot and the
+    // pages next to `at` stay as long as there are others
     void pg_evict(int at) {
-        int best_k = 0, best_r = -1;
-        double most = 0;
+        if (!hia_opened && pg_nram >= HIA_FEW) {
+            hia_open(at);
+            if (pg_vram.size() >= pg_group()) return;
+        }
+        pg_out(at);
+    }
+    // more than a few pages move: the pool takes its VRAM from the pages
+    void hia_open(int at) {
+        hia_opened = true;
+        const size_t least = hia_least_bytes() / HIA_PGB, have = pg_kv(), room = have > least ? (have - least) * HIA_PGB >> 20 : 0, more = 32;   // more: MiB besides the copies
+        int mb = (int)std::min<size_t>(hia_pool_mb_(), room > more ? room - more : 0);
+        graphs_flush();                           // they read K / V without the pool
+        if (mb < 64) return;                      // chosen rows are read from RAM directly
+        const size_t n = (((size_t)mb + more) << 20) / HIA_PGB;
+        while (pg_vram.size() < n) pg_out(at);
+        size_t gone = 0;
+        for (; gone < n && !pg_vram.empty(); gone++, pg_nv--) {
+            cuMemRelease((CUmemGenericAllocationHandle)pg_vram.back());
+            pg_vram.pop_back();
+        }
+        dev_bytes -= gone * HIA_PGB;
+        pg_pool = gone;
+        {
+            std::lock_guard<std::mutex> lk(hia_mx());
+            for (; !hia_pool && mb >= 64; mb = hia_pool ? mb : mb / 2) {   // VRAM in pieces: a smaller one
+                ha_pool_mb() = mb;
+                ha_pools().erase(dev);
+                hia_pool = ha_pool_for(dev, false, false);
+            }
+        }
+        if (hia_pool) {
+            dev_bytes += (size_t)mb << 20;
+            const size_t n = POOL / HIA_PGR;
+            if (cudaMalloc(&pg_reads, 2 * n * sizeof(unsigned)) != cudaSuccess) pg_reads = nullptr, cudaGetLastError();   // by age only
+            else {
+                CU(cudaMemset(pg_reads, 0, 2 * n * sizeof(unsigned)));
+                CU(cudaHostAlloc((void**)&pg_hreads, 2 * n * sizeof(unsigned), 0));
+                hia_pool->reads[0] = pg_reads;
+                hia_pool->reads[1] = pg_reads + n;
+            }
+        }
+        fprintf(stderr, "[ink] K / V go to RAM from now on: %.2f GB of them stay in VRAM, %s\n", pg_kv() * HIA_PGB / 1e9,
+                hia_pool ? "the rows read from RAM are kept in a pool" : "no VRAM for a pool");
+    }
+    // nothing is in RAM any more: the pool gives its VRAM back
+    void hia_close() {
+        CU(cudaDeviceSynchronize());
+        graphs_flush();
+        if (hia_pool) {
+            dev_bytes -= (size_t)ha_pool_mb() << 20;
+            std::lock_guard<std::mutex> lk(hia_mx());
+            ha_pool_free(*hia_pool);
+            ha_pools().erase(dev);
+            hia_pool = nullptr;
+        }
+        cudaFree(pg_reads);
+        if (pg_hreads) cudaFreeHost(pg_hreads);
+        pg_reads = pg_hreads = nullptr;
+        pg_steps = pg_since = 0;
+        pg_prompt = true;
+        for (; pg_pool; pg_pool--) {
+            CUmemAllocationProp p = {};
+            p.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+            p.location = {CU_MEM_LOCATION_TYPE_DEVICE, dev};
+            CUmemGenericAllocationHandle h = 0;
+            if (cuMemCreate(&h, HIA_PGB, &p, 0) != CUDA_SUCCESS) break;   // somebody else has it now
+            pg_vram.push_back((unsigned long long)h);
+            pg_nv++;
+            dev_bytes += HIA_PGB;
+        }
+        pg_pool = 0;
+        hia_opened = false;
+        fprintf(stderr, "[ink] K / V are all in VRAM again\n");
+    }
+    void pg_out(int at) {
+        int best_k = 0, best_r = -1, most = 0;
+        bool best_old = false;
+        double best_w = 0;
         for (int s = -1; s < S; s++) {                // -1: rows that no slot has now (copied ahead of a bind)
             if (s >= 0 && !hia_ext[s]) continue;
             const int r0 = s < 0 ? 0 : sbase[s] / HIA_PGR, r1 = s < 0 ? (int)pg_kept.size() : pg_end(s) - HIA_KEEP + 1;
-            int n = 0, first[2] = {-1, -1};
-            for (int r = r0; r < r1; r++) {
-                if ((r > at - HIA_KEEP && r <= at) || (s < 0 && !pg_kept[r])) continue;
-                for (int k = 0; k < 2; k++)
-                    if (pg_is[k][r] == 1) {
-                        n++;
-                        if (first[k] < 0) first[k] = r;
-                    }
-            }
-            const double w = n * (s >= 0 && hia_now - hia_ran[s] > 256 ? 1e6 : 1.);
-            if (w <= most) continue;
-            most = w;
-            best_k = first[1] >= 0 ? 1 : 0;
-            best_r = first[best_k];
+            int n = 0, vk = 0, vr = -1;
+            double w = 1e30;
+            for (int k = 1; k >= 0; k--)
+                for (int r = r0; r < r1; r++) {
+                    if ((r > at - HIA_KEEP && r <= at) || (s < 0 && !pg_kept[r]) || pg_is[k][r] != 1) continue;
+                    n++;
+                    const double x = pg_heat[k][r] <= 1 ? 0 : pg_worth(k, r);     // read by no step
+                    if (x < w) w = x, vk = k, vr = r;
+                }
+            const bool old = s >= 0 && hia_now - hia_ran[s] > 256;
+            if (vr < 0 || (best_r >= 0 && (old != best_old ? best_old : w != best_w ? w > best_w : n <= most))) continue;
+            best_k = vk;
+            best_r = vr;
+            best_old = old;
+            best_w = w;
+            most = n;
         }
         for (int d = 0; best_r < 0 && d < (int)pg_kept.size(); d++)   // only last pages are left: one far from `at`
             for (int r : {d, (int)pg_kept.size() - 1 - d})
@@ -227,9 +421,95 @@
         ICHECK(best_r >= 0, "INK_HIA_RAM: too little VRAM for K / V");
         pg_move(best_k, best_r, true);
     }
+    // n pages of VRAM for something else than K / V
+    void pg_take(size_t n, int at) {
+        while (pg_vram.size() < n) pg_evict(at);
+    }
+    void aux_add(size_t bytes, size_t stride, size_t chunk, int heads, char*& base) {
+        HiaAux x{{}, stride, chunk, heads, {}};
+        ICHECK(x.R.reserve(dev, bytes, HIA_PGB, "inkling index"), "VMM reserve of %zu bytes failed", bytes);
+        base = x.R.base;
+        x.users.assign(x.R.ch.size(), 0);
+        hia_aux.push_back(std::move(x));
+    }
+    // f(range, chunk) for page r's rows (and the chunks a slot's index may be shifted by) in every range of hia_aux
+    template <class F>
+    void aux_each(int r, F&& f) {
+        for (auto& x : hia_aux)
+            for (int h = 0; h < x.heads; h++) {
+                const size_t a = h * x.stride + (size_t)r * (HIA_PGR / HA_CHUNK) * x.chunk;
+                const size_t b = std::min((h + 1) * x.stride, a + (HIA_PGR / HA_CHUNK + 2) * x.chunk);
+                for (size_t c = a / HIA_PGB; c * HIA_PGB < b; c++) f(x, c);
+            }
+    }
+    void aux_map(int r) {
+        if (aux_has[r]) return;
+        aux_has[r] = true;
+        aux_each(r, [&](HiaAux& x, size_t c) {
+            if (x.users[c]++) return;
+            pg_take(1, r);
+            x.R.ch[c] = pg_vram.back();
+            pg_vram.pop_back();
+            pg_aux++;
+            pg_map((CUdeviceptr)(uintptr_t)x.R.base + c * HIA_PGB, x.R.ch[c]);
+            CU(cudaMemsetAsync(x.R.base + c * HIA_PGB, 0, HIA_PGB, st));
+        });
+    }
+    void aux_free(int r) {                        // nothing may be running
+        if (!aux_has[r]) return;
+        aux_has[r] = false;
+        aux_each(r, [&](HiaAux& x, size_t c) {
+            if (--x.users[c]) return;
+            ICHECK(cuMemUnmap((CUdeviceptr)(uintptr_t)x.R.base + c * HIA_PGB, HIA_PGB) == CUDA_SUCCESS, "index page");
+            pg_vram.push_back(x.R.ch[c]);
+            x.R.ch[c] = 0;
+            pg_aux--;
+        });
+    }
+    // a slot's rings (lazy ring sets) from the same pages
+    bool hia_ring_map(int sl) {
+        const size_t pc = lz_piece / lz_gran, n = lzR.size() * pc;
+        if (pg_kv() < n + hia_least_bytes() / HIA_PGB) return false;
+        pg_take(n, -HIA_PGR);
+        for (auto& R : lzR)
+            for (size_t c = sl * pc; c < (sl + 1) * pc; c++) {
+                R.ch[c] = pg_vram.back();
+                pg_vram.pop_back();
+                pg_ring++;
+                pg_map((CUdeviceptr)(uintptr_t)R.base + c * HIA_PGB, R.ch[c]);
+                CU(cudaMemsetAsync(R.base + c * HIA_PGB, 0, HIA_PGB, st));
+            }
+        return true;
+    }
+    void hia_ring_unmap(int sl) {
+        const size_t pc = lz_piece / lz_gran;
+        for (auto& R : lzR)
+            for (size_t c = sl * pc; c < (sl + 1) * pc; c++) {
+                if (!R.ch[c]) continue;
+                ICHECK(cuMemUnmap((CUdeviceptr)(uintptr_t)R.base + c * HIA_PGB, HIA_PGB) == CUDA_SUCCESS, "ring page");
+                pg_vram.push_back(R.ch[c]);
+                R.ch[c] = 0;
+                pg_ring--;
+            }
+    }
+    // the rows that VRAM, the pages in RAM and `spare` more bytes of RAM can hold
+    int hia_rows_room(size_t spare) const {
+        if (!hia_ram) return POOL;
+        const size_t vram = pg_kv(), index = (size_t)(POOL - hia_aux_rows()) * hia_aux_row() / HIA_PGB;   // the index still grows
+        const size_t here = (vram > index ? vram - index : 0) + pg_nh;
+        const size_t rows = here * HIA_PGR / (2 * pg_group()) + spare / (hia_nfull_() * 2 * HD * 2 * NKV);
+        return (int)std::min<size_t>(rows, POOL);
+    }
+    int hia_aux_rows() const { return (int)std::count(aux_has.begin(), aux_has.end(), 1) * HIA_PGR; }
     // rows [from, to) of the pool are mapped
     void pg_rows(int from, int to) {
         bool idle = false;
+        for (int r = from / HIA_PGR; r * HIA_PGR < std::min(to, POOL); r++) {
+            if (aux_has[r]) continue;
+            if (!idle) CU(cudaDeviceSynchronize());
+            idle = true;
+            aux_map(r);
+        }
         for (int r = from / HIA_PGR; r * HIA_PGR < std::min(to, POOL); r++)
             for (int k = 0; k < 2; k++) {
                 if (pg_is[k][r]) continue;
@@ -259,6 +539,10 @@
             idle = true;
             pg_free(r);
         }
+        for (; pg_host.size() > 4 * pg_group(); pg_nh--) {   // RAM for others
+            cuMemRelease((CUmemGenericAllocationHandle)pg_host.back());
+            pg_host.pop_back();
+        }
     }
     void hia_ensure(int sl, int rows) {
         rows = std::min(rows, slim[sl]);
@@ -268,7 +552,7 @@
     }
     // the slot's next rows are written from p on: pages well past it are free again, the last ones before it come back to VRAM
     void hia_retreat(int sl, int p) {
-        const int room = ch + REL;
+        const int room = (hia_nrows ? hia_nrows : ch) + REL;
         if (hia_ext[sl] <= p + room + 3 * HIA_PGR) return;
         const int last = pg_end(sl), g = (sbase[sl] + p) / HIA_PGR;
         hia_ext[sl] = p + 1;
@@ -277,6 +561,13 @@
         for (int r = g; r > g - HIA_KEEP && r >= sbase[sl] / HIA_PGR; r--)
             for (int k = 0; k < 2; k++)
                 if (pg_is[k][r] == 2 && pg_vram.size() >= 3 * pg_group()) pg_move(k, r, false);   // leaves room for the next page of both
+    }
+    // the slot's rows are not needed any more
+    void hia_leave(int sl) {
+        if (!hia_ram || !hia_on || !hia_ext[sl]) return;
+        const int r0 = sbase[sl] / HIA_PGR, r1 = pg_end(sl) + 1;
+        hia_ext[sl] = 0;
+        pg_release(r0, r1);
     }
     // a slot has got another interval (its rows are copied already) or another limit
     void hia_rebind(int sl, int base0, int lim0, int p) {
@@ -295,14 +586,19 @@
         if (moved || slim[sl] > lim0)
             for (int k = 0; k < 2; k++) hia_home(sl, k, moved ? 0 : lim0);
     }
+    // rows about to be read by a copy: an unmapped page is an error here, not a crash in the driver
+    void hia_check(int src, int n) const {
+        for (int r = src / HIA_PGR; hia_ram && n > 0 && r <= (src + n - 1) / HIA_PGR; r++)
+            ICHECK(pg_is[0][r] && pg_is[1][r], "K / V rows [%d, %d): page %d is gone", src, src + n, r);
+    }
     // rows of the pool about to be written by a copy: they stay mapped until the slot they are for is bound
     void hia_copy_to(int dst, int n) {
         if (!hia_ram || n <= 0) return;
         pg_rows(dst, dst + n);
         for (int r = dst / HIA_PGR; r <= (dst + n - 1) / HIA_PGR; r++) pg_kept[r] = true;
     }
-    // the most rows the pool can have with K / V in RAM: the kernels' int index, and the RAM that is free (the same for every rank)
-    int hia_ram_rows() const {
+    // the rows whose K / V the free RAM can hold (read once: the same for every rank); 8 GB stay free
+    int hia_host_rows() const {
         static const int most = [this] {
             const long long per = (long long)hia_nfull_() * 2 * HD * 2 * NKV;   // every rank's heads
             long long kb = 0;
@@ -312,34 +608,46 @@
                     if (sscanf(line, "MemAvailable: %lld", &kb) == 1) break;
                 fclose(f);
             }
-            const long long index = INT_MAX / (NKV * HD) - 1, ram = kb ? (long long)(kb * 1024 * 0.85) / per : index;
-            return (int)(std::min(index, ram) / HIA_PGR * HIA_PGR);
+            return (int)std::min<long long>(INT_MAX / 2, std::max(0ll, kb * 1024 - ((long long)8 << 30)) / per / HIA_PGR * HIA_PGR);
         }();
         return most;
+    }
+    // the most rows the pool can have with K / V in RAM: the kernels' int index, and what RAM and VRAM hold together
+    int hia_ram_rows() const {
+        const long long index = INT_MAX / (NKV * HD) - 1, vram = dev_free_() / (2 * HD * 2 * hia_nfull_() * nkvA()) / 2;
+        return (int)(std::min(index, hia_host_rows() + vram) / HIA_PGR * HIA_PGR);
     }
     // the ranges of the full applications' K / V, before the rest of the state
     void hia_ram_alloc() {
         hia_ram = true;
         for (auto& x : pg_is) x.assign(POOL / HIA_PGR, 0);
+        for (auto& x : pg_heat) x.assign(POOL / HIA_PGR, 0.f);
         pg_kept.assign(POOL / HIA_PGR, false);
         hia_ext.assign(S, 0);
         hia_ran.assign(S, 0);
-        const size_t g = hia_grp_bytes(), least = 2 * (HIA_KEEP + 1) * g, most = (size_t)2 * (POOL / HIA_PGR) * g;
-        const size_t need = fixed_bytes(dr_on) + hia_extra + (size_t)POOL * ctx_tok_bytes(dr_on), fr = dev_free_(), grow = (size_t)2.6e9;   // a prefill chunk of 8K rows
-        size_t b = fr > need + grow ? fr - need - grow + least : least;
-        if (const char* e = getenv("INK_HIA_VRAM")) b = (size_t)atoi(e) << 20;
-        b = std::min(most, std::max(least, b)) / g * g;
+        aux_has.assign(POOL / HIA_PGR, 0);
+        const size_t g = hia_grp_bytes(), least = hia_least_bytes(), kv = (size_t)2 * (POOL / HIA_PGR) * g;
+        // the index and the drafter's layer: whole pages in every head's range
+        const size_t aux = (size_t)POOL * hia_aux_row() + hia_edges() * HIA_PGB;
+        const size_t rings = lazy ? lz_ringb * (o.pool_auto > 0 ? 1 : S) : 0, all = lazy ? lz_ringb * S : 0;
+        // (the drafter's weights, 0.61 GB of fixed_bytes, are on the card already)
+        const size_t need = fixed_bytes(dr_on) - hia_fixed_bytes() + (size_t)0.25e9 - (dr_on ? (size_t)0.61e9 : 0) + hia_extra + (size_t)POOL * hia_load_row(), fr = dev_free_();
+        size_t b = fr > need ? fr - need : 0;
+        if (const char* e = getenv("INK_HIA_VRAM")) b = ((size_t)atoi(e) << 20) + aux;
+        b = std::min(kv + aux + all, std::max(least + aux, b) + rings) / HIA_PGB * HIA_PGB;
         for (size_t i = 0; i < b / HIA_PGB; i++) pg_vram.push_back(pg_new(false));
         dev_bytes += b;
-        pg_room = (int)(b / g / 2);
         CU((cudaError_t)cuMemAddressReserve(&pg_side, g, HIA_PGB, 0, 0));
         CU(cudaEventCreateWithFlags(&hia_pev, cudaEventDisableTiming));
         std::lock_guard<std::mutex> lk(hia_mx());
-        ha_pool_mb() = hia_pool_mb_();
-        fprintf(stderr, "[ink] K / V of the full applications: up to %.2f GB in VRAM, %.2f GB in RAM\n", b / 1e9, (most - b) / 1e9);
+        ha_pool_mb() = hia_pool_mb_();            // > 0: ha_init makes the maps
+        if (!getenv("HIATTN_POOL_BITS")) ha_pool_bits() = 16;   // the same replies as with all K / V in VRAM
+        fprintf(stderr, "[ink] K / V, index and drafter of %d rows share %.2f GB of VRAM; about the first %d rows fit, more go to RAM\n", POOL, b / 1e9,
+                std::min(POOL, hia_vram_rows()));
     }
-    void hia_rows_pool(ha_rows& K, ha_rows& Vr, const ha_layer& I, const ha_pool* P) const {
+    void hia_rows_pool(ha_rows& K, ha_rows& Vr, const ha_layer& I, const ha_pool* P, int sl) const {
         if (!P) return;
+        K.first = Vr.first = sbase[sl];
         ha_pool_attach(K, *P, 0, I.map[0], I.capacity);
         ha_pool_attach(Vr, *P, 1, I.map[1], I.capacity);
     }
@@ -361,6 +669,7 @@
         if (hia_ram && !keep) {
             hia_ran[sl] = ++hia_now;
             hia_retreat(sl, p);
+            if (hia_opened && !pg_nram) hia_close();
         }
         const int c = p / HA_CHUNK;
         if (c < hia_ix[sl]) {
@@ -373,7 +682,13 @@
             ha_drop<<<1, 32, 0, st>>>(hia_D.state + sl, c, nullptr, nullptr, hia_D.H, 0);
         }
         if (hia_ram && !keep) {
-            hia_ensure(sl, p + std::max(ch, (int)MROW) + REL);
+            if (hia_pool && pg_since >= HIA_WIN && !pg_prompt) {
+                CU(cudaDeviceSynchronize());
+                pg_look(false);
+                pg_trade(sl);
+                pg_since = 0;
+            }
+            hia_ensure(sl, p + (hia_nrows ? hia_nrows : std::max(ch, (int)MROW)) + REL);
             hia_look();
         }
     }
@@ -416,8 +731,15 @@
         hia_L.resize(n);
         hia_nfull = n;
         std::lock_guard<std::mutex> lk(hia_mx());
-        for (auto& x : hia_L) ICHECK(ha_init(x, nkvA(), POOL, false), "INK_HIA: no memory for the index");
-        if (dr_on && dsko(1) == SKO_G) ICHECK(ha_init(hia_D, nkvA(), POOL + DB, false), "INK_HIA: no memory for the drafter's index");
+        for (auto& x : hia_L) ICHECK(ha_init(x, nkvA(), POOL, false, !hia_ram), "INK_HIA: no memory for the index");
+        if (dr_on && dsko(1) == SKO_G) ICHECK(ha_init(hia_D, nkvA(), POOL + DB, false, !hia_ram), "INK_HIA: no memory for the drafter's index");
+        auto paged = [&](ha_layer& x) {
+            const size_t per = (size_t)ha_subs() * 136;
+            aux_add(x.H * x.cap[0] * per, x.cap[0] * per, per, x.H, x.sub);
+        };
+        for (auto& x : hia_L)
+            if (hia_ram) paged(x);
+        if (hia_ram && hia_D.state) paged(hia_D);
         hia_inram.assign(S, false);
         hia_ix.assign(S, 0);
         hia_dix.assign(S, 0);
@@ -460,11 +782,6 @@
         hia_w = (float*)dmalloc(qv * hia_wmax * 4, &dev_bytes);
         hia_part = (float*)dmalloc(qv * hia_pmax * HD * 4, &dev_bytes);
         hia_meta = (float2*)dmalloc(qv * hia_pmax * 8, &dev_bytes);
-        if (hia_ram) {
-            hia_pool = ha_pool_for(dev, false, false);
-            ICHECK(hia_pool, "INK_HIA_RAM: no VRAM for the pool");
-            dev_bytes += (size_t)hia_pool_mb_() << 20;
-        }
         hia_on = true;
         if (hia_ram) {
             for (int k = 0; k < 2; k++)
@@ -556,7 +873,7 @@
         K.bf16 = Vr.bf16 = true;
         A_hia A{Qf + r * QD, Rf + r * NQ * DREL, y.projT, Sf + r * NQ, P + r * y.NP, AO + r * QD, posp + r};
         A.ldp = y.NP;
-        hia_rows_pool(K, Vr, I, hia_pool);
+        hia_rows_pool(K, Vr, I, hia_pool, g.sl);
         hia_run(I, K, Vr, hia_pool, 4 * li + grp, g.b, g.G, HIA_NEAR, z.read[grp], z.open[grp], A);
     }
     void hia_attn(const Layer& y, int a) {
@@ -629,7 +946,7 @@
         const HiaSizes z = hia_psizes();
         ha_rows K = hia_rows(s.K, HD * 2, s.cap, I.sk, I), Vr = hia_rows(s.V, HD * 2, s.cap, I.sv, I);
         K.bf16 = Vr.bf16 = true;
-        hia_rows_pool(K, Vr, I, hia_pool);
+        hia_rows_pool(K, Vr, I, hia_pool, cur);
         if (hia_pool) CU(cudaStreamWaitEvent(st, hia_pev, 0));   // one sub-chunk at a time uses the pool
         std::vector<ha_lay> B(np);
         for (int i = 0; i < np; i++) {

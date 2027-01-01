@@ -302,6 +302,12 @@ static bool store_fit(Handle& h, size_t extra, Entry* adding, bool keep_partial 
     return h.store_bytes + other + extra <= lim;
 }
 bool srv_store_fit(Handle& h, size_t extra) { return store_fit(h, extra, nullptr); }
+int srv_ram_rows(const Handle& h) {
+    if (!h.e->kv_in_ram()) return h.pool;
+    const size_t avail = mem_available(), keep = arch_margin() / 2;
+    if (!avail) return h.pool;
+    return std::min(h.pool, h.e->pool_room(avail + h.store_bytes > keep ? avail + h.store_bytes - keep : 0));
+}
 
 // [dyn-slots-r4] (the r1fix / r2fix rule of src/common/kv_slots.h: below the max an idle conversation gives up its slot only when it
 // survives whole) archived as it is, or the store holds what it still has to write (rows past the shared / kept ones, its

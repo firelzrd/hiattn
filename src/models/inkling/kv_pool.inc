@@ -34,10 +34,10 @@
         return lazy ? n : S;
     }
     // pool rows mapped with nb ring sets backed (all of POOL when not lazy)
-    int rows_at(int nb) const { return lazy ? slotp::pool_rows_at(lz_budget, nb, lz_ringb, lz_stepb, lz_pg, POOL) : POOL; }
+    int rows_at(int nb) const { return hia_ram && lazy ? hia_index_fit(nb) : lazy ? slotp::pool_rows_at(lz_budget, nb, lz_ringb, lz_stepb, lz_pg, POOL) : POOL; }
     // the possibility of lazy ring sets on this card (the fit asks before it charges one ring set)
     bool lazy_possible() {
-        if (tps || hia_ram_asked() || (S <= 1 && !lazy_forced())) return false;
+        if (tps || (S <= 1 && !lazy_forced())) return false;
 #ifdef _WIN32
         return false;   // (as the Qwen4 lazy blocks: device VMM under WDDM untested)
 #else
@@ -56,6 +56,7 @@
         if (cuMemGetAllocationGranularity(&g, &pr, CU_MEM_ALLOC_GRANULARITY_MINIMUM) != CUDA_SUCCESS || !g) return false;
         const size_t piece = (size_t)nkvA() * RING * HD * 2;
         if (piece % g || g % ((size_t)HD * 2)) return false;
+        if (hia_ram_want() && g != HIA_PGB) return false;
         lz_gran = g;
         lz_pg = (int)(g / ((size_t)HD * 2));
         lz_piece = piece;
@@ -111,6 +112,7 @@
         lz_live = rows;
     }
     bool ring_map(int sl) {
+        if (hia_ram) return hia_ring_map(sl);
         const size_t pc = lz_piece / lz_gran;
         for (auto& R : lzR) {
             size_t add = 0;
@@ -121,6 +123,7 @@
         return true;
     }
     void ring_unmap(int sl) {   // (after lz_sync)
+        if (hia_ram) return hia_ring_unmap(sl);
         const size_t pc = lz_piece / lz_gran;
         for (auto& R : lzR) dev_bytes -= R.release_chunks(sl * pc, (sl + 1) * pc);
     }

@@ -120,6 +120,7 @@ void Engine::fake_depth(int n) {   // bench only: decode as if n tokens were in 
     }
     if (q.dr_on)
         for (int i = 0; i < 3; i++) {
+            if (q.hia_ram && q.dsko(i) == q.SKO_G) continue;
             CU(cudaMemsetAsync(q.DK[i], 0, (size_t)NKV * q.dcap[i] * HD, q.st));
             CU(cudaMemsetAsync(q.DV[i], 0, (size_t)NKV * q.dcap[i] * HD, q.st));
             CU(cudaMemsetAsync(q.DKS[i], 0, (size_t)NKV * q.dcap[i] * 4, q.st));

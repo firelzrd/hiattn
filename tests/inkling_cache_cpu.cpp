@@ -24,6 +24,9 @@ void Engine::copy_rows(int, int, int) {}
 void Engine::ring_save(std::vector<unsigned char>& o) const { o.assign(64 << 10, 1); }
 void Engine::ring_load(const std::vector<unsigned char>&, int) {}
 void Engine::ring_finalize() {}
+static bool g_in_ram = false;   // K / V of the slots may be in host RAM
+bool Engine::kv_in_ram() const { return g_in_ram; }
+int Engine::pool_room(size_t spare) const { return 1000 + (int)(spare / RB); }   // (1,000 rows in VRAM)
 void Engine::rows_save(int src, int n, std::vector<unsigned char>& out) const {
     g_saves++;
     g_last_src = src;
@@ -614,6 +617,25 @@ int main() {
         set_headroom(4.0);
         qe_mem_guard(&h);
         check("P8: nothing goes while there is RAM", h.store.size() == 2);
+        // K / V in host RAM: the rows the pool may use follow the free RAM and what the archive can give back
+        fresh(h, 1);
+        h.pool = 1 << 20;
+        set_headroom(1.0);
+        const int plain = srv_ram_rows(h);
+        g_in_ram = true;
+        const int some = srv_ram_rows(h);
+        h.store_bytes = 400 * RB;
+        const int more = srv_ram_rows(h);
+        h.store_bytes = 0;
+        set_headroom(-50.0);
+        const int none = srv_ram_rows(h);
+        h.pool = 500;
+        const int small = srv_ram_rows(h);
+        g_in_ram = false;
+        check("R1: rows with K / V in RAM: VRAM, half of the margin, the archive", plain == 1 << 20 && some > 1000 && some < 1 << 20 &&
+              std::abs(more - some - 400) < 200 && none == 1000 && small == 500,
+              std::to_string(some) + " " + std::to_string(more) + " " + std::to_string(none));
+        set_headroom(4.0);
         // a copy dropped while its slot holds the text: the slot counts as not archived, so an eviction copies it again
         fresh(h, 2);
         setenv("QE_KV_ARCHIVE_GB", std::to_string(700.0 * RB / 1073741824.0).c_str(), 1);

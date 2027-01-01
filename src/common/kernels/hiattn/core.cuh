@@ -56,6 +56,7 @@ struct ha_rows {
     const char * pool = nullptr;
     const int *  map = nullptr;
     int          items = 0, item = 1, row_bytes = 0, item_bytes = 0, pool_fmt = 0;   // item: cells per item
+    int          first = 0;             // the row 0 in the whole cache (ha_pool::reads)
     // closed chunks in two planes, see planes.cuh: slots of the items as above; low == nullptr: the upper plane alone
     const int *  up = nullptr, * low = nullptr;
     const char * up_data = nullptr, * low_data = nullptr;
@@ -1341,7 +1342,8 @@ static float ha_spread() {
 
 // once per layer, for the longest context the cache can hold: nothing is moved or rebuilt while the context grows
 // clusters: whether summaries of clusters are kept (most of the index)
-static bool ha_init(ha_layer & L, int H, long long cells, bool clusters_too) {
+// sub_too = false: the caller provides L.sub
+static bool ha_init(ha_layer & L, int H, long long cells, bool clusters_too, bool sub_too = true) {
     L.release();
     L.H = H;
     L.capacity = (cells + HA_CHUNK - 1) / HA_CHUNK * HA_CHUNK;
@@ -1359,8 +1361,8 @@ static bool ha_init(ha_layer & L, int H, long long cells, bool clusters_too) {
     L.total = row + ha_budget();                 // the last ha_budget() rows are scratch for ha_rest
     bool ok = cudaMalloc(&L.sk, (size_t) H * L.total * 256) == cudaSuccess
            && cudaMalloc(&L.sv, (size_t) H * L.total * 256) == cudaSuccess;
-    if (ha_ranks_sub()) ok = ok && cudaMalloc(&L.sub, (size_t) H * L.cap[0] * ha_subs() * 136) == cudaSuccess;
-    for (int l = 0; ok && !L.sub && l < L.nlevels; l++) {
+    if (ha_ranks_sub() && sub_too) ok = ok && cudaMalloc(&L.sub, (size_t) H * L.cap[0] * ha_subs() * 136) == cudaSuccess;
+    for (int l = 0; ok && !ha_ranks_sub() && l < L.nlevels; l++) {
         ok = cudaMalloc(&L.lo[l], (size_t) H * L.cap[l] * 512) == cudaSuccess
           && cudaMalloc(&L.hi[l], (size_t) H * L.cap[l] * 512) == cudaSuccess;
     }

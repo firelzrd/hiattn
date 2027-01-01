@@ -10,7 +10,7 @@
     size_t ctx_tok_bytes(bool dr) const {
         int nfull = 0;
         for (int a = 0; a < NAPP; a++) nfull += L[a < NL ? a : LOOP0 + (a - NL) % (LOOP1 - LOOP0)].full ? 1 : 0;
-        size_t b = hia_ram_want() ? (size_t)nfull * nkvA() * 5 : (size_t)nfull * 2 * nkvA() * HD * 2;   // [hia] K / V in RAM: the pool's maps
+        size_t b = hia_ram_want() ? (size_t)nfull * nkvA() : (size_t)nfull * 2 * nkvA() * HD * 2;   // [hia] K / V in RAM: the pool's maps
         if (hia_want()) b += ((size_t)nfull * nkvA() * (ha_subs() * 136 + 512) + HA_CHUNK - 1) / HA_CHUNK;   // the index
         if (dr && hia_want()) b += ((size_t)nkvA() * (ha_subs() * 136 + 512) + HA_CHUNK - 1) / HA_CHUNK;
         if (dr) b += 2 * (size_t)NKV * (HD + 4) + (getenv("INK_DR_TEST") ? (size_t)H * 2 + 4 * (size_t)NKV * (HD + 4) : 0);
@@ -35,7 +35,13 @@
     int tp_pool = 0, tp_ctx = 0, tp_S = 1;
     int tp_ch[2] = {0, 0};   // [ink-tp-pf] this rank's chunk ladder choice (capacity, split)
     bool tp_dr = false;
+    char tp_ram[16] = {};    // [rank] its K / V do not fit in its VRAM
     void tp_fit() {
+        const bool ram = hia_ram_short();
+        tpc->bar.wait();
+        for (auto* r : tpc->R) r->tp_ram[sh.rank] = ram;
+        tpc->bar.wait();
+        for (size_t i = 0; i < tpc->R.size(); i++) hia_ram_on |= tp_ram[i] != 0;
         if (tpc->per_dev[dev] > 1) {
             POOL = o.pool > 0 ? o.pool : S * o.max_ctx;
             fprintf(stderr, "[ink] TP rank %d shares GPU %d with %d ranks: no memory fit (pool %d rows)\n", sh.rank, dev, tpc->per_dev[dev], POOL);
@@ -64,6 +70,7 @@
         if (dr_on && tps) tp_dr_screen();
     }
     void fit_memory() {
+        if (!tpc) hia_ram_on = hia_ram_short();
         size_t fr = 0, tot = 0;
         CU(cudaMemGetInfo(&fr, &tot));
         // slots: every slot has its rings + conv states (fixed) and max_ctx global K / V rows
@@ -89,7 +96,7 @@
             // slots x max_ctx), the fit charges one ring set and keeps every slot (no halving); the others are backed on
             // use from the pool's top rows (back_slot). INK_SLOT_LAZY=2: always; 0 / INK_DYN_SLOTS=0: 2.0's fit below
             if (lazy_possible()) {
-                const int want = (int)std::min<long long>((long long)S0 * o.max_ctx, 1 << 30);
+                const int want = (int)std::min<long long>((long long)S0 * o.max_ctx, hia_ram_want() ? hia_ram_rows() : 1 << 30);
                 // [dyn-slots-r45fix] (review L2) the conv states of the slots without a ring set are allocated at load too
                 const size_t conv_b = (size_t)NAPP * 6 * (KVD + H) * 4;
                 auto rows = [&](bool dr, int nring) -> long long {
@@ -100,7 +107,7 @@
                     const char* v = getenv("INK_DRAFT_MIN_CTX");
                     return std::max(1024, v && *v ? atoi(v) : 16384);
                 }();
-                if (slotp::lazy_fit(rows(dr_on, S0 - 1), want, lazy_forced())) {
+                if (slotp::lazy_fit(rows(dr_on, S0 - 1), want, lazy_forced() || hia_ram_want())) {
                     bool floor_hit = false;
                     for (int pass = dr_on ? 0 : 1; pass < 2; pass++) {
                         const bool dr = pass == 0;
@@ -117,6 +124,7 @@
                             lazy = true;
                             lz_fit_rows = c0;
                             dr_on = dr;
+                            hia_extra = extra(dr) + slotp::ink_unringed_conv(S0, 0, (size_t)NAPP * 6 * (KVD + H) * 4);
                             POOL = (int)c;
                             o.max_ctx = std::min(o.max_ctx, POOL);
                             const long long r20 = rows(dr, S0 - 1);
@@ -308,7 +316,8 @@
                     ICHECK(ring_map(sl), "not enough device memory for slot %d's ring set", sl);
                     lz_back[sl] = 1;
                 }
-                pool_map_to(POOL);
+                if (hia_ram) lz_live = rows_at(lz_nback());      // K / V pages are mapped as rows are used
+                else pool_map_to(POOL);
                 ICHECK(lz_live >= lz_pg, "not enough device memory for the K / V pool");
                 // (the rows the fit charged when the whole reserve mapped: the < one chunk of rows below them is room for later trades)
                 const long long br = lz_live == POOL ? std::max<long long>(lz_live, lz_fit_rows) : lz_live;

@@ -11,6 +11,23 @@ bool Engine::slot_backed(int slot) const { return !p_->lazy || (slot >= 0 && slo
 int Engine::slots_backed() const { return p_->lz_nback(); }
 int Engine::pool_live() const { return p_->lazy ? p_->lz_live : p_->POOL; }
 int Engine::pool_rows_at(int nbacked) const { return p_->rows_at(nbacked); }
+bool Engine::kv_in_ram() const { return (p_->tpc ? p_->tpc->R[0] : p_)->hia_ram; }
+int Engine::pool_room(size_t spare) const {
+    int n = p_->tpc ? INT_MAX : p_->hia_rows_room(spare);
+    if (p_->tpc)
+        for (auto* r : p_->tpc->R) n = std::min(n, r->hia_rows_room(spare));
+    return n;
+}
+void Engine::rows_free(int slot) {
+    if (TP_OUTER) return tp_all_v(p_->tpc, [=](Engine& e, int) { e.rows_free(slot); });
+    p_->hia_leave(slot);
+}
+int Engine::vram_rows(int nbacked) const {
+    int n = p_->tpc ? INT_MAX : p_->hia_vram_fit(nbacked);
+    if (p_->tpc)
+        for (auto* r : p_->tpc->R) n = std::min(n, r->hia_vram_fit(nbacked));
+    return n;
+}
 bool Engine::back_slot(int slot) { return p_->back_slot(slot); }
 bool Engine::unback_slot(int slot) { return p_->unback_slot(slot); }
 int Engine::pool_regrow() { return p_->pool_regrow(); }

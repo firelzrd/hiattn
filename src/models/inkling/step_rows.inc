@@ -34,6 +34,7 @@
         }
         nseg_h = n;
         *hpos = rpos_h[0];
+        hia_tick(false, MROW);
         for (int j = 0; j < n; j++) hia_touch(sl[j], spos[sl[j]]);
         rows_batch = true;
         rows_run(R);
@@ -64,7 +65,10 @@
     // [ink-srv-gap] step ms by rows, per depth bucket (the deepest slot of the step: < 4K, 4-8K, 8-16K, .. >= 256K): one
     // table for all depths kept a 120K request's costs (extra rows cheap) for the next short reply, which then drafted
     // 2.2x the rows (prose 111 vs 133 tok/s on a fresh server)
-    double e_rows_b[8][MROW + 1] = {}, e_dr[9] = {};
+    // [hia] the last bucket: some of the rows' K / V are in host RAM (pol_ram, as of the step before); never fixed, not saved
+    double e_rows_b[9][MROW + 1] = {}, e_dr[9] = {};
+    bool pol_ram = false;
+    int row_bucket(int p) const { return pol_ram ? 8 : depth_bucket(p); }
     double* e_rows = e_rows_b[0];
     // [hia-poltab] the row budget prices rows by a fixed table and stops measuring, so the rows of a step do not follow
     // the timing of the run (with indexed attention the keys read depend on them, and so would the text). INK_POLTAB=file, or
@@ -74,8 +78,8 @@
     // still follow the timing
     static constexpr long long POLTAB_MIN = 64;
     std::string poltab;
-    bool poltab_tried = false, fixed_b[8] = {}, fixed_dr[9] = {};
-    long long poltab_n = 0, cnt_b[8] = {}, cnt_dr[9] = {};
+    bool poltab_tried = false, fixed_b[9] = {}, fixed_dr[9] = {};
+    long long poltab_n = 0, cnt_b[9] = {}, cnt_dr[9] = {};
     std::string poltab_default() const {
         std::string dir;
         if (const char* d = getenv("QE_DISK_CACHE"); d && *d) dir = d;
@@ -257,7 +261,7 @@
         }
         set_stop(0.f, 0);
         const auto td = std::chrono::steady_clock::now();
-        e_rows = e_rows_b[depth_bucket(maxpos)];
+        e_rows = e_rows_b[row_bucket(maxpos)];
         draft_rows_run(n, maxpos);
         double dms = 1e3 * std::chrono::duration<double>(std::chrono::steady_clock::now() - td).count();
         if (tps) tp_bcast_draft(&dms, false, n);   // the rows' tokens come from hdr (VTOK)
@@ -321,8 +325,10 @@
         bs_tv = tv;
         step_rows_k(sl, nr.data(), toks.data(), n, arg.data(), acc.data());
         const double vms = 1e3 * std::chrono::duration<double>(std::chrono::steady_clock::now() - tv).count();
-        const bool fixed = fixed_b[depth_bucket(maxpos)];
-        if (!rr_cold && !fixed) Impl::ema(e_rows[R], vms, 0.2), cnt_b[depth_bucket(maxpos)]++;   // [ink-tp-vseen] steady-state times only
+        const bool fixed = fixed_b[row_bucket(maxpos)];
+        if (!rr_cold && !fixed) Impl::ema(e_rows[R], vms, 0.2), cnt_b[row_bucket(maxpos)]++;   // [ink-tp-vseen] steady-state times only
+        pol_ram = false;
+        for (int z = 0; z < n; z++) pol_ram |= hia_on && hia_ram && hia_inram[sl[z]];
         if (!poltab.empty() && !(fixed && fixed_dr[n]) && (!tps || sh.rank == 0) && ++poltab_n % 64 == 0) poltab_save();
         if (bs_dbg && (!tps || sh.rank == 0)) {
             auto us = [](auto a, auto b) { return 1e6 * std::chrono::duration<double>(b - a).count(); };

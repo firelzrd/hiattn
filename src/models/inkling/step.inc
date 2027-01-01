@@ -15,6 +15,7 @@
             memcpy(emb_rows_h + (size_t)t * H, emb_host + (size_t)ids[t] * H, H * 2);
         }
         *hpos = pos;
+        hia_tick(T > 1, T);
         hia_touch(cur, pos);
     }
     // everything on the device for T tokens (graph-capturable for T = 1: no host reads, position from dpos)

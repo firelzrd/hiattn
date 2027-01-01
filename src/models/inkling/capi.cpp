@@ -87,6 +87,7 @@ static void evict(Handle& h, int j) {
     s.toks.clear();
     s.next = -1;
     s.cap = 0;
+    h.e->rows_free(j);
     s.snap.clear();
     s.snap_toks.clear();
     s.places.clear();
@@ -134,11 +135,14 @@ static bool compact_below(Handle& h, int me, long top, long extra) {
         const int k = keep_rows(h, j, me), r = o.held();
         if (k == 0) {
             o.cap = 0;
+            h.e->rows_free(j);
             continue;
         }
+        const bool moved = o.base != to;
         move_rows(h, o.base, to, r);
         o.base = to;
         o.cap = k;
+        if (moved && h.e->kv_in_ram()) bind_only(h, j, false);   // [hia] the engine gives pages back by its slots' intervals
         to += k;
     }
     h.compactions++;
@@ -236,7 +240,7 @@ int dyn_pick(Handle& h, int need, bool* reuse_slot) {
     x.max = S;
     x.claimed_free = sc.cfree >= 0;
     x.lent_free = sc.lfree >= 0;
-    x.grow_free = sc.lfree >= 0 && kept + need <= h.e->pool_rows_at(nb + 1);
+    x.grow_free = sc.lfree >= 0 && kept + need <= std::min(h.e->pool_rows_at(nb + 1), h.e->vram_rows(nb + 1));
     x.idle_any = sc.v_any >= 0;
     x.idle_cold = sc.v_cold >= 0;
     if (sc.v_cold >= 0 && nb < S) {
@@ -281,8 +285,18 @@ int dyn_pick(Handle& h, int need, bool* reuse_slot) {
 }
 // pool rows this many busy slots could have (every other ring set given back; the whole pool when not lazy)
 static int pool_for_busy(const Handle& h, int nbusy) {
-    if (!h.e->slot_lazy()) return h.pool;
-    return slotp::pool_for_busy(h.pool, h.e->pool_rows_at(std::max(1, nbusy)));
+    if (!h.e->slot_lazy()) return srv_ram_rows(h);
+    return std::min(srv_ram_rows(h), slotp::pool_for_busy(h.pool, h.e->pool_rows_at(std::max(1, nbusy))));
+}
+
+// [hia] the pool a sequence of n rows may count on while others hold `busy` rows (nbusy busy slots with its own). Waiting
+// for the running ones is faster than running together from host RAM: K / V go there for a conversation that is too long
+// for VRAM by itself, and while it runs only short ones join it
+static long admit_pool(const Handle& h, long busy, long n, int nbusy) {
+    const long pool = pool_for_busy(h, nbusy);
+    if (busy <= 0 || !h.e->kv_in_ram()) return pool;
+    const long vram = h.e->vram_rows(nbusy);
+    return busy <= vram || n > vram / 4 ? std::min(pool, vram) : pool;
 }
 
 bool srv_room(Handle& h, int i, int need) {
@@ -301,6 +315,22 @@ bool srv_room(Handle& h, int i, int need) {
         for (size_t j = 0; j < h.s.size(); j++)
             if ((int)j != i && h.s[j].cap > 0) iv.push_back({h.s[j].base, h.s[j].base + h.s[j].cap});
         std::sort(iv.begin(), iv.end());
+        // [hia] K / V in host RAM: room in the pool is no use without RAM for it, an idle slot goes first
+        long others = 0;
+        for (auto& x : iv) others += x.second - x.first;
+        // an idle conversation that survives in the archive leaves before K / V of a running one go to RAM
+        if (h.e->kv_in_ram() && others + need > h.e->vram_rows(-1)) {
+            int old = -1;
+            for (size_t j = 0; j < h.s.size(); j++)
+                if ((int)j != i && h.s[j].cap > 0 && h.s[j].idle() && (old < 0 || h.s[j].use < h.s[old].use) && srv_reuse_fits(h, (int)j)) old = (int)j;
+            if (old >= 0) {
+                evict(h, old);
+                dyn_shrink(h, i);
+                compacted = false;
+                continue;
+            }
+        }
+        const bool tight = others > 0 && others + need > srv_ram_rows(h);
         std::vector<std::pair<int, int>> gaps;
         int at = 0;
         for (auto& x : iv) {
@@ -308,6 +338,7 @@ bool srv_room(Handle& h, int i, int need) {
             at = std::max(at, x.second);
         }
         if (at < P) gaps.push_back({at, P});
+        if (tight) gaps.clear();
         const int h0 = me.cap > 0 ? me.held() : 0;
         // 1. in place: the gap holding my base
         if (me.cap > 0)
@@ -324,6 +355,7 @@ bool srv_room(Handle& h, int i, int need) {
             int nb = -1;
             if (h0 == 0) {
                 nb = iv.empty() ? 0 : g.first + (g.second - g.first - need) / 2;
+                if (h.e->kv_in_ram() && nb / 8192 * 8192 >= g.first) nb = nb / 8192 * 8192;   // whole pages
             } else {
                 for (int c : {g.first, me.base + h0, g.second - need})
                     if (nb < 0 && c >= g.first && c + need <= g.second && (c >= me.base + h0 || c + h0 <= me.base)) nb = c;
@@ -332,11 +364,12 @@ bool srv_room(Handle& h, int i, int need) {
             }
             me.base = nb;
             me.cap = std::min(g.second - nb, need + grow);
+            if (h0 > 0 && h.e->kv_in_ram()) bind_only(h, i, false);
             return true;
         }
         // 3. compaction (once): every slot's rows to the pool's start in order; idle intervals (and mine) cut to their
         // rows, busy ones keep the room of their next step / prompt
-        if (!compacted) {
+        if (!compacted && !tight) {
             compacted = true;
             compact_below(h, i, P, 0);
             continue;
@@ -771,6 +804,7 @@ void end_paused(Handle& h, Slot& s) {
     s.toks.clear();
     s.next = -1;
     s.cap = 0;
+    h.e->rows_free((int)(&s - h.s.data()));
     s.snap.clear();
     s.snap_toks.clear();
     s.places.clear();
@@ -794,6 +828,7 @@ bool pause_one(Handle& h, int j, const char* why) {
     s.paused = true;
     s.pause_ord = ++h.tick;
     s.cap = 0;
+    h.e->rows_free(j);
     s.prov_cut(0);
     s.archived = false;
     h.pauses++;
@@ -891,13 +926,15 @@ void resume_paused(Handle& h, const int* slots, int n) {
     const long room = resume_room(h);
     auto growth = [&](int held, long limit) { return pool_reserve(mode, room, h.pool, h.seq_max, held, limit); };
     long busy = 0;
+    int nbusy = 1;
     for (const Slot& o : h.s)
-        if (!o.idle() && !o.paused) busy += run_rows(h, o);
+        if (!o.idle() && !o.paused) busy += run_rows(h, o), nbusy++;
     for (int k : pz) {
         Slot& s = h.s[k];
         const int held = (int)s.pk.toks.size(), need = held + VR + SLACK;
         const long want = resume_want(busy, held, growth(held, s.pk.limit));
-        if (busy + want > h.pool) return;
+        if (busy + want > (h.e->kv_in_ram() ? admit_pool(h, busy, want, nbusy) : h.pool)) return;
+        nbusy++;
         // (resume_review2 L-c: a reply resumed alone counts with its reserve for the next one, as a running sequence)
         busy += std::max(want, (long)held + (old_rule ? 0 : VR) + SLACK + growth(held, s.pk.limit));
         try {
@@ -1159,7 +1196,7 @@ int qe_can_admit(void* p, int n) {
     // [dyn-slots-r4] lazy ring sets: the pool the busy slots and this one could have (the others' ring sets go back)
     int nbusy = 1;
     for (const Slot& s : h->s) nbusy += !s.idle();
-    const long pool = pool_for_busy(*h, nbusy);
+    const long pool = admit_pool(*h, busy, n, nbusy);
     const long room = std::min<long>({(long)reply, pool / 16, (long)std::max(0, h->seq_max - n - 1)});
     const long want = (long)n + SLACK + (busy > 0 ? room : 0);
     return free_slot && n < h->seq_max && busy + want <= pool;
@@ -1505,10 +1542,12 @@ int qe_pause_for(void* p, int n, int prio) try {
     if (!free_slot) return 0;   // pausing frees no slot
     static const int reply = std::max(0, ink_env_int("INK_ADMIT_REPLY_ROWS", 2048));
     long busy = 0;
+    int nbusy = 1;
     std::vector<int> vs;
     for (size_t i = 0; i < h->s.size(); i++) {
         const Slot& s = h->s[i];
         if (s.idle() || s.paused) continue;
+        nbusy++;
         busy += std::max(s.cap, s.held());
         // ([ink-resume] resume_review2 L-a: only a reply that can come back)
         if (s.gen && s.next >= 0 && s.cap > 0 && s.pf_done < 0 && pool_fits_ever((long)s.held() + 1 + SLACK, h->pool, h->seq_max))
@@ -1516,16 +1555,20 @@ int qe_pause_for(void* p, int n, int prio) try {
     }
     const long room = std::min<long>({(long)reply, (long)h->pool / 16, (long)std::max(0, h->seq_max - n - 1)});
     const long want = (long)n + SLACK + room;
-    if (busy + want <= h->pool) return 1;
+    // (not lazy and no K / V in host RAM: h->pool)
+    auto fits = [&](long b, size_t paused) {
+        return b + want <= (h->e->kv_in_ram() ? admit_pool(*h, b, n, nbusy - (int)paused) : h->pool);
+    };
+    if (fits(busy, 0)) return 1;
     // ([ink-resume] resume_review2 L-f: src/common/kv_order.h, the most recently admitted first, as the growth pause)
     vs = qe_pool::pause_order(vs, [&](int j) { return h->s[j].admit; });
     size_t k = 0;
     long left = busy;
-    while (k < vs.size() && left + want > h->pool) {
+    while (k < vs.size() && !fits(left, k)) {
         const Slot& s = h->s[vs[k++]];
         left -= std::max(s.cap, s.held());
     }
-    if (left + want > h->pool) return 0;   // pausing all of them would not make it fit: pause none
+    if (!fits(left, k)) return 0;   // pausing all of them would not make it fit: pause none
     {   // [ink-srv-review-fix] M2: their host copies within the host-RAM budget (store entries dropped first, LRU), else none
         size_t need = 0;
         for (size_t i = 0; i < k; i++) need += park_need(*h, vs[i]);
@@ -1551,6 +1594,7 @@ int qe_pause_for(void* p, int n, int prio) try {
         s.paused = true;
         s.pause_ord = ++h->tick;
         s.cap = 0;
+        h->e->rows_free(j);
         s.prov_cut(0);
         s.archived = false;
         h->pauses++;

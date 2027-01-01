@@ -5,6 +5,7 @@
 
 #define HA_POOL_TRY 8           // slots a new item looks at: the one unused for longest is taken
 #define HA_POOL_HMAX 64
+#define HA_POOL_PAGE 8192
 
 struct ha_pool_state {
     unsigned now;                                       // calls so far
@@ -20,6 +21,7 @@ struct ha_pool {
     unsigned * stamp[2] = {nullptr, nullptr};           // call of the last use
     int ** owner[2] = {nullptr, nullptr};               // the map entry that points to the slot
     int * todo[2] = {nullptr, nullptr};                 // map entries of the missing items
+    unsigned * reads[2] = {nullptr, nullptr};           // the engine's: items chosen per HA_POOL_PAGE rows of the cache
     int slots[2] = {0, 0}, row_bytes[2] = {0, 0}, fmt[2] = {0, 0};
 };
 
@@ -30,7 +32,8 @@ static __global__ void ha_pool_touch(const ha_rows R, const ha_pool P, int kind,
     const int n = kind == 0 ? lay->par[HA_C] : lay->read;
     const unsigned now = P.state->now;
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < H * n; i += gridDim.x * blockDim.x) {
-        const int at = (i / n) * R.items + chosen[(i / n) * kmax + i % n], slot = R.map[at];
+        const int it = chosen[(i / n) * kmax + i % n], at = (i / n) * R.items + it, slot = R.map[at];
+        if (P.reads[kind]) atomicAdd(&P.reads[kind][(R.first + it * R.item) / HA_POOL_PAGE], 1u);
         if (slot >= 0) P.stamp[kind][slot] = now;
         else if (slot == -1) P.todo[kind][atomicAdd(&P.state->missing[kind], 1)] = at;     // -2: the cache itself is in VRAM
     }
@@ -81,7 +84,8 @@ static __global__ void ha_pool_fill(const ha_rows R, const ha_pool P, int kind) 
                     raw[r * 32 + w % words] = ((const unsigned long long *)(R.kv + (row0 + r0 + r) * R.cell_stride + h * R.head_stride))[w % words];
                 }
                 __syncthreads();
-                if (R.pool_fmt != 2) {
+                const bool q8 = R.pool_fmt == HA_FMT_Q8 && !R.q8;
+                if (R.pool_fmt != 2 && !q8) {
                     for (int w = t; w < batch * words; w += HA_BLOCK)
                         ((unsigned long long *)(to + (size_t)(r0 + w / words) * R.row_bytes))[w % words] = raw[w / words * 32 + w % words];
                 } else {
@@ -99,15 +103,23 @@ static __global__ void ha_pool_fill(const ha_rows R, const ha_pool P, int kind) 
                     };
                     auto step = [&](int c) { return most * (1.0f - 0.07f * c) / 7.5f; };
                     auto level = [&](float v, float d) { return fminf(fmaxf(floorf(v / d), -8.0f), 7.0f); };
-                    load(t / lanes);
-                    for (int c = t % lanes; c < 8; c += lanes) {
+                    if (q8 && t < units) {                          // 32 dimensions: a scale and 32 signed bytes
+                        load(t);
+                        char * o = to + (size_t)(r0 + t / 4) * R.row_bytes + (t % 4) * 34;
+                        const half d = __float2half(most / 127);
+                        const float f = __half2float(d);
+                        *(half *) o = d;
+                        for (int j = 0; j < 32; j++) o[2 + j] = (signed char)(f > 0 ? fminf(fmaxf(rintf(x[j] / f), -127.0f), 127.0f) : 0.0f);
+                    }
+                    if (!q8) load(t / lanes);
+                    for (int c = t % lanes; !q8 && c < 8; c += lanes) {
                         const float d = step(c);
                         float err = 0;
                         if (most > 0) for (int j = 0; j < 32; j++) { const float y = (level(x[j], d) + 0.5f) * d - x[j]; err += y * y; }
                         errs[t / lanes * 8 + c] = err;
                     }
                     __syncthreads();
-                    if (t < units) {
+                    if (!q8 && t < units) {
                         load(t);
                         int c = 0;
                         for (int e = 1; e < 8; e++) if (errs[t * 8 + e] < errs[t * 8 + c]) c = e;
@@ -130,10 +142,12 @@ static __global__ void ha_pool_fill(const ha_rows R, const ha_pool P, int kind) 
     }
 }
 
-// HIATTN_POOL: MiB of VRAM for the copies (0: no pool); HIATTN_POOL_KEYS: percent of it for keys; HIATTN_POOL_BITS: 4, or 8
+// HIATTN_POOL: MiB of VRAM for the copies (0: no pool); HIATTN_POOL_KEYS: percent of it for keys; HIATTN_POOL_BITS: 4, 8, or 16
 // for copies in the format of the cache
 static int ha_pool_env(const char * name, int otherwise) { return getenv(name) ? atoi(getenv(name)) : otherwise; }
 static int & ha_pool_mb() { static int n = ha_pool_env("HIATTN_POOL", 0); return n; }     // the engine may set it
+
+static int & ha_pool_bits() { static int n = ha_pool_env("HIATTN_POOL_BITS", 4); return n; }     // the same
 
 static std::map<int, ha_pool> & ha_pools() { static std::map<int, ha_pool> all; return all; }
 
@@ -146,6 +160,12 @@ static void ha_pool_reset(ha_pool & P) {
     HA_CHECK(cudaDeviceSynchronize());          // the streams of the backend do not wait for a plain cudaMemset
 }
 
+static void ha_pool_free(ha_pool & P) {
+    for (int i = 0; i < 2; i++) { cudaFree(P.data[i]); cudaFree(P.stamp[i]); cudaFree(P.owner[i]); cudaFree(P.todo[i]); }
+    cudaFree(P.state);
+    P = ha_pool();
+}
+
 // the pool of the device, made at its first use; nullptr: none
 static ha_pool * ha_pool_for(int device, bool kq8, bool vq8) {
     if (ha_pool_mb() <= 0) return nullptr;
@@ -153,11 +173,11 @@ static ha_pool * ha_pool_for(int device, bool kq8, bool vq8) {
     const auto it = all.find(device);
     if (it != all.end()) return it->second.state ? &it->second : nullptr;
     ha_pool & P = all[device];
-    const int share = std::min(95, std::max(5, ha_pool_env("HIATTN_POOL_KEYS", 60))), bits = ha_pool_env("HIATTN_POOL_BITS", 4);
+    const int share = std::min(95, std::max(5, ha_pool_env("HIATTN_POOL_KEYS", 60))), bits = ha_pool_bits();
     const bool q8[2] = {kq8, vq8};
     bool ok = true;
     for (int i = 0; i < 2; i++) {
-        P.fmt[i] = bits == 4 ? 2 : q8[i];
+        P.fmt[i] = bits == 4 ? 2 : bits == 8 || q8[i];
         P.row_bytes[i] = P.fmt[i] == 2 ? 72 : P.fmt[i] == 1 ? 136 : 256;
         const size_t item = (size_t) P.row_bytes[i] * ha_pool_item(i), bytes = (size_t) ha_pool_mb() * 1048576 / 100 * (i == 0 ? share : 100 - share);
         P.slots[i] = (int)(bytes / (item + sizeof(unsigned) + sizeof(int *)));
@@ -168,9 +188,7 @@ static ha_pool * ha_pool_for(int device, bool kq8, bool vq8) {
     }
     ok = ok && cudaMalloc(&P.state, sizeof(ha_pool_state)) == cudaSuccess && cudaMemset(P.state, 0, sizeof(ha_pool_state)) == cudaSuccess;
     if (!ok) {
-        for (int i = 0; i < 2; i++) { cudaFree(P.data[i]); cudaFree(P.stamp[i]); cudaFree(P.owner[i]); cudaFree(P.todo[i]); }
-        cudaFree(P.state);
-        P = ha_pool();
+        ha_pool_free(P);
         cudaGetLastError();
         fprintf(stderr, "hiattn: out of memory for the pool\n");
         return nullptr;
@@ -188,7 +206,7 @@ static void ha_pool_attach(ha_rows & R, const ha_pool & P, int kind, const int *
     R.items = (int)(capacity / R.item);
     R.row_bytes = P.row_bytes[kind];
     R.item_bytes = R.row_bytes * R.item;
-    R.pool_fmt = P.fmt[kind] != 2 && R.bf16 ? HA_FMT_BF16 : P.fmt[kind];
+    R.pool_fmt = P.fmt[kind] == 0 && R.bf16 ? HA_FMT_BF16 : P.fmt[kind];
 }
 
 // after the choice of items (lists of level 0 for keys, of the clusters for values), before they are read

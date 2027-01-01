@@ -6,7 +6,8 @@ Back to the [README](../../README.md). Settings for every model: [common setting
 [thinkingmachines/Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) (NVFP4 / MXFP8 experts as
 shipped) plus two small files of mine ([bpx03/Inkling-2-Mini-QEngine](https://huggingface.co/bpx03/Inkling-2-Mini-QEngine):
 INT8 dense attention weights and a trained DSpark drafter): a looped sparse mixture-of-experts model (26.4B
-parameters, 3.4B active) on one 24 GB card (about 131K tokens of context) or two with GPU P2P (about 565K), with
+parameters, 3.4B active) on one 24 GB card or two with GPU P2P (contexts that VRAM
+has no room for continue in host RAM: see [Long contexts](#long-contexts-indexed-attention-hia)), with
 exact DSpark drafts and up to 8 conversations decoded together. RTX 3090-class cards (compute capability 8.6) only.
 
 **Weights**: the official checkpoint's NVFP4 / MXFP8 experts as they are; dense attention weights GPTQ INT8, one scale per 128 inputs (`--dense-weights g15`: the original bf16 weights, lossless). Headline speed and quality: the [headline numbers](../benchmarks.md#headline-numbers).
@@ -47,7 +48,8 @@ server is ready about 9 s (one card) or 15 s (2 cards) after start with the file
   only). One card by default; `QE_DEVICES=a,b` (or `--devices`) splits it over two cards, which needs GPU P2P between
   them: without peer access the start stops with that reason. Three cards work (an uneven head split) but are not part
   of the 1.6 checks.
-- **Host RAM** only for the conversation archive (below); the model itself stays in VRAM.
+- **Host RAM** for the conversation archive (below) and for the K/V of long contexts that VRAM has no room for; the
+  model itself stays in VRAM.
 - Linux and an NVIDIA driver with CUDA 13.1 support, as for the other models.
 
 **What works**
@@ -63,8 +65,8 @@ server is ready about 9 s (one card) or 15 s (2 cards) after start with the file
 - **Several conversations at once**: up to 8 (`INK_SLOTS`, 1-16; when they don't fit the server serves fewer and says
   so). On one card the slots are dynamic (since 2.1): a slot's fixed state (~0.34 GB) is taken from the K/V pool only
   while the slot is used and goes back when the pool needs the room, so the max costs no context. They share one K/V
-  pool, and one conversation may use all of it: per conversation about 565K tokens on 2 cards and 131K on one card
-  with the default weights. Replies decode together in one step,
+  pool, and one conversation may use all of it: what fits in VRAM is about 538K tokens on 2 cards and
+  115K on one card with the default weights, and longer ones continue in host RAM. Replies decode together in one step,
   and a reply's tokens are the same as when it runs alone.
 - **Prompt cache**: a follow-up turn reuses its conversation's K/V; idle conversations move to host RAM
   (`QE_KV_ARCHIVE_GB`, default 128 GiB, never closer than `QE_KV_ARCHIVE_MARGIN_GB` = 8 GiB to `MemAvailable`) and
@@ -150,12 +152,25 @@ then those of QEngine without HIA.
   the depth where it is faster (`INK_HIA_MIN`, `INK_HIA_PPMIN` set it by hand).
 - The index takes about 0.25 GB per card and 3% of the K/V memory. The context lengths on this page were measured without
   it. With it they are 5 to 7% shorter: 114,656 in place of 122,848 tokens per conversation on one card, 537,568 in
-  place of 565,216 on two.
+  place of 565,216 on two. Longer ones continue in host RAM (next point).
 - The rows of a verify step share one choice. With the drafter, the rows of a step come from a table of step times
   (`INK_POLTAB`, kept in `~/.cache/qengine`), so the same input gives the same text once its depth is in the table.
-- `INK_HIA_RAM=1` moves the older K/V to host RAM when VRAM runs out, for contexts that do not fit otherwise
-  (1.04M tokens on 2 cards, 4.8 GB of K/V in VRAM and 12.4 GB in RAM per card).
+- K/V that VRAM has no room for go to host RAM by themselves (`INK_HIA_RAM=0`: never). With 62 GB of host RAM a
+  conversation can then have 466,912 tokens on one card instead of 114,656, and the model's whole 1,048,576 on two.
+  While everything fits nothing goes to RAM, and a long context gives the same replies either way. Idle conversations go to the
+  archive first, and a new prompt waits (or a running reply pauses) as long as VRAM cannot hold both: running from
+  RAM is for a conversation that is too long for VRAM by itself, and only short ones join it.
+- With K/V in RAM a step is slower. `HIATTN_POOL_BITS` chooses between exact copies and more of them (table below).
 - Settings: the `INK_HIA*` and `HIATTN_*` rows of [advanced settings](../advanced.md).
+
+K/V in host RAM, 257,621 tokens on one RTX 3090 (RAM over PCIe 3.0 x16), codes and loss with the same copies on two
+cards with 2.6 GB of K/V in VRAM:
+
+| `HIATTN_POOL_BITS` | decode with drafts | codes found (of 40) | loss |
+|---|---|---|---|
+| `16` (default) | 150 tok/s, 27.6 ms per step | 40 | 0.1993, as with all K/V in VRAM |
+| `8` | 178 tok/s, 22.7 ms per step | 39 | 0.2002 |
+| `4` | 201 tok/s, 23.4 ms per step | 37 | 0.2034 to 0.2053 |
 
 Measured on 2 x RTX 3090 (one conversation, decode tok/s with / without drafts, two runs each):
 

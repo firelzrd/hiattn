@@ -95,6 +95,7 @@
         ICHECK(n >= 0 && src >= 0 && dst >= 0 && src + n <= POOL && dst + n <= POOL && (src + n <= dst || dst + n <= src || n == 0),
                "copy_rows %d -> %d x %d (pool %d)", src, dst, n, POOL);
         if (n == 0 || src == dst) return;
+        hia_check(src, n);
         hia_copy_to(dst, n);
         pool_parts([&](uint8_t* b, size_t rb, size_t pitch, int nh) {
             cp2d(b + dst * rb, pitch, b + src * rb, pitch, n * rb, nh, cudaMemcpyDeviceToDevice);
@@ -131,6 +132,7 @@
     }
     void rows_save_raw(int src, int n, unsigned char* outp) {   // [ink-tp-srv] into pool_row_bytes() x n bytes at outp
         ICHECK(n >= 0 && src >= 0 && src + n <= POOL, "rows_save %d x %d", src, n);
+        hia_check(src, n);
         const size_t per = pool_row_bytes(), tot = per * n;
         (void)tot;
         const int step = per ? (int)std::max<size_t>(1, STG_MAX / per) : n;

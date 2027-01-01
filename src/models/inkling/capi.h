@@ -270,6 +270,7 @@ void srv_hint_save(Handle& h, int i);
 // the store's budget (QE_KV_ARCHIVE_GB, MemAvailable - QE_KV_ARCHIVE_MARGIN_GB) counts the paused / parked host copies
 // and a partial idle archive too (srv_host_extra); drops store entries (LRU) until `extra` more bytes fit
 bool srv_store_fit(Handle& h, size_t extra);
+int srv_ram_rows(const Handle& h);   // [hia] the pool's rows that VRAM and the free host RAM can hold; the archive gives way
 // [ink-archprot] a start of ids[0, n): protect the store entry it would restore from now (srv_source) until srv_protect_end;
 // an archive that cannot fit without it is not stored (its conversation goes, as without room)
 // own: the start's slot (-1 not chosen yet); fallback: also protect the best store fallback of an evictable slot source

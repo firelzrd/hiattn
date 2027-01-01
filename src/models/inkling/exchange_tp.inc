@@ -508,6 +508,7 @@
             plain_run = r.plain_run;
             memcpy(e_rows_b, r.e_rows_b, sizeof e_rows_b);
             memcpy(e_dr, r.e_dr, sizeof e_dr);
+            pol_ram = r.pol_ram;
         }
     }
     void tp_max(int idx, unsigned long long* key, int* arg, int nr = 1) {

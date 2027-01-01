@@ -152,6 +152,11 @@ public:
     int slots_backed() const;
     int pool_live() const;
     int pool_rows_at(int nbacked) const;
+    // [hia] K / V may go to host RAM: the rows the pool can hold when `spare` more bytes of it are used; else pool()
+    bool kv_in_ram() const;
+    void rows_free(int slot);           // the slot holds no rows any more: their memory is free (until its next bind)
+    int pool_room(size_t spare) const;
+    int vram_rows(int nbacked) const;   // the rows VRAM alone can hold with that many ring sets (-1: those of now)
     bool back_slot(int slot);
     bool unback_slot(int slot);
     int pool_regrow();

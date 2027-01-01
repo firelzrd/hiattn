@@ -51,7 +51,7 @@ int pf_choose_chunk() {
         size_t slots = 0;
         // [ink-srv-merge] every sequence slot has its drafter caches; [ink-srv-capi] the global layer's is one pool for
         // all slots (dr_alloc), counted once (S x the pool reserved ~0.8 GB too much at 8 slots: 256-row chunks)
-        for (int i = 0; i < 3; i++) slots += (size_t)dr_cap(i) * (i == 1 && !getenv("INK_DR_TEST") ? 1 : S);   // (dsko's rule; SKO_G may not exist yet)
+        for (int i = 0; i < 3; i++) slots += (size_t)dr_cap(i) * (i == 1 && !getenv("INK_DR_TEST") ? !hia_ram : S);   // (dsko's rule; SKO_G may not exist yet)
         // block buffers for min(S, 8) sequences
         fixed += slots * NKV * (2 * HD + 8) + ((size_t)96 << 20) + dr_blk_bytes(std::min(S, 8)) - dr_blk_bytes(1);
     }
@@ -453,6 +453,7 @@ void pf_warm() {
     }
     if (dr_on)
         for (int i = 0; i < 3; i++) {
+            if (hia_ram && dsko(i) == SKO_G) continue;
             CU(cudaMemsetAsync(DK[i], 0, (size_t)NKV * dcap[i] * HD, st));   // [ink-dr-fp8] E4M3 bytes + scales
             CU(cudaMemsetAsync(DV[i], 0, (size_t)NKV * dcap[i] * HD, st));
             CU(cudaMemsetAsync(DKS[i], 0, (size_t)NKV * dcap[i] * 4, st));

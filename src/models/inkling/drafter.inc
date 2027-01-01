@@ -204,8 +204,13 @@
             dkstr[i] = (size_t)NKV * dcap[i] * HD;
             dsstr[i] = (size_t)NKV * dcap[i];
             const size_t ns = dsko(i) == SKO_G ? 1 : S;   // [ink-srv-pool] the global layer: one pool
-            DK[i] = (uint8_t*)dmalloc(ns * dkstr[i], &dev_bytes);
-            DV[i] = (uint8_t*)dmalloc(ns * dkstr[i], &dev_bytes);
+            if (hia_ram && dsko(i) == SKO_G) {   // [hia] pages, as rows are used
+                aux_add(dkstr[i], (size_t)dcap[i] * HD, (size_t)HA_CHUNK * HD, NKV, (char*&)DK[i]);
+                aux_add(dkstr[i], (size_t)dcap[i] * HD, (size_t)HA_CHUNK * HD, NKV, (char*&)DV[i]);
+            } else {
+                DK[i] = (uint8_t*)dmalloc(ns * dkstr[i], &dev_bytes);
+                DV[i] = (uint8_t*)dmalloc(ns * dkstr[i], &dev_bytes);
+            }
             DKS[i] = (float*)dmalloc(ns * dsstr[i] * 4, &dev_bytes);
             DVS[i] = (float*)dmalloc(ns * dsstr[i] * 4, &dev_bytes);
         }
