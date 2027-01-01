@@ -16,7 +16,7 @@ The `-plus` branches have the same HIA as the branch they are built on, unless a
 | Several conversations with HIA at once | no (1) | no (1) | yes | yes | yes |
 | **When VRAM runs short** | | | | | |
 | Older cells move to RAM | yes | no | yes | yes | - (2) |
-| Cells split into upper and lower 4 bits, moved step by step | yes; by itself in `hia-llama-plus` (11) | no | no (3) | yes (4) | - (13) |
+| Cells split into upper and lower 4 bits, moved step by step | yes; by itself in `hia-llama-plus` (11, 14) | no | no (3) | yes (4) | - (13) |
 | **When RAM runs short too** | | | | | |
 | Lower 4 bits dropped | yes | no | no | yes (4) | - (13) |
 | Only summaries kept (pruning) | yes | no | no | yes (5) | yes (12) |
@@ -43,3 +43,4 @@ The `-plus` branches have the same HIA as the branch they are built on, unless a
 11. In `hia-llama` with `HIATTN_PLANES=1`. `hia-llama-plus` does it when the KV cache may not fit in VRAM.
 12. Only on integrated GPUs, or with `MUSE_GLIMMER_KV_BUDGET`.
 13. Gufo keeps the cells with 4 bits from the start, the rounding the model was trained with, so there is no lower half to move or to drop. Pruning is the first step (12).
+14. Once split, the cells are read with their upper 4 bits only, also while the lower ones are in RAM. All lower halves are dropped at once when RAM runs short, which does not change replies.
