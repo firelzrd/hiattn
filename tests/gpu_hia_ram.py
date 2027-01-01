@@ -63,4 +63,13 @@ hia._index.clear(); check("pool, nothing lent", cells, T); pools(0)
 step([(0, "a", 30), (1, "b", 20)]); n = len(hia._lent); assert n > 0; pools(n); check("pool, %d blocks lent" % n, cells, T, clear=False); pools(n)
 hia._pools.clear(); check("a new pool, %d blocks lent" % n, cells, T); pools(n)
 step([(1, "b", 20)]); pools(len(hia._lent)); step([]); pools(0); check("pool, all given back", cells, T, clear=False); pools(0)
+# a pool that must drop chunks all the time: each view holds the bytes of its chunks, whichever way they were loaded
+hia_ram.POOL = 24; p = hia.Pool(k, 200, 24); c = hia.Cache(k, v, ks, vs, table[0]); n = len(table[0]) * p.per; all = hia.pages(k, 64 * hia.CELL).view(torch.float64).view(torch.int64); step1 = k.stride(0) // p.unit; reads = []
+for i in range(300):
+    x = torch.randperm(n, device=d)[: int(torch.randint(1, 160, (1,)))] if i % 3 else torch.arange(i, i + 90, device=d); hold = i % 7 == 5; m = p.load(c, x, hold=hold); reads.append(int(p.reads)); assert m is not None, i
+    at = m.table[x].long(); at = at // step1 * 7 + at % step1 // (64 * hia.CELL // p.unit); src = table[0][x // 7].long() * 7 + x % 7
+    assert (at < 1400).all() and (all[at // 7, at % 7] == all[src // 7, src % 7]).all(), i
+    o = p.owner[p.owner >= 0]; assert len(o.unique()) == len(o) == (p.where >= 0).sum() and (p.where[o] == (p.owner >= 0).nonzero()[:, 0]).all(), i
+    if hold: p.release()
+print("small pool: %d to %d chunks from RAM per load" % (min(reads), max(reads))); assert min(reads) < 20 < max(reads)
 print("ok")

@@ -26,6 +26,15 @@
          )
  
          numtoks_iter = map(num_tokens_per_req.__getitem__, req_ids)
+@@ -1939,7 +1942,7 @@
+             self.dp_size,
+             self.dp_rank,
+             max_query_len=max_query_len,
+-            need_eager=is_profile or skip_compiled,
++            need_eager=is_profile or skip_compiled or hia_gen.ends(batch_req_state),
+             num_active_loras=num_active_loras,
+             parallel_config=self.parallel_config,
+             allow_ubatching=(
 @@ -2178,9 +2181,11 @@
              self.kv_connector.pre_forward(
                  scheduler_output, input_batch, attn_metadata=attn_metadata

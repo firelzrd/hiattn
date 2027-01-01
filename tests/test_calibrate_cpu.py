@@ -12,4 +12,11 @@ assert at((1, 1e-4), (0, 1e-4)) == 4096                            # always fast
 found = dict(tg=dict(min=50176), pp=dict(min=0))
 assert c.settings({"VLLM_HIA_TG": "auto,768,4096,8", "VLLM_HIA_PP_MIN": "auto"}, found) == {"VLLM_HIA_TG": "50176,768,4096,8", "VLLM_HIA_PP_MIN": "0"}
 assert c.settings({"VLLM_HIA_TG": "61440,768,4096,8", "VLLM_HIA_PP_MIN": "57344"}, found) == {"VLLM_HIA_TG": "61440,768,4096,8", "VLLM_HIA_PP_MIN": "57344"}
+# a measurement that other programs disturbed is used, but not kept for later starts
+import json, tempfile, types
+c.CACHE = tempfile.mktemp(); c.key = lambda: "k"; os.environ.update(VLLM_HIA_TG="auto,768,4096,8", VLLM_HIA_PP_MIN="auto")
+for calm in (1.6, 1.02):
+    c.subprocess = types.SimpleNamespace(run=lambda *a, **k: types.SimpleNamespace(returncode=0, stderr="", stdout=json.dumps(dict(found, calm=calm)))); got, how = c.find()
+    assert got["tg"]["min"] == 50176 and "measured in" in how and ("disturbed" in how) == (calm > c.CALM) == (not os.path.exists(c.CACHE)), (calm, how)
+assert c.find()[1] == "kept from an earlier start"
 print("calibration ok")

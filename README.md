@@ -28,6 +28,11 @@ This branch adds [HIA](https://github.com/firelzrd/hiattn), a training-free spar
 At 1,039k tokens a generation step takes 27.1 ms instead of 67.8, and the prompt is read 2.8 times as fast. With
 `HIA=0 ./scripts/start.sh` the server is the one described below, where all measurements are without HIA. See [docs/HIA.md](docs/HIA.md).
 
+With it a part of the KV cache is in RAM, 9 GiB per GPU (`HIA_RAM`). When that is full, too, long conversations go down to 4 bits and then to summaries
+instead of being lost as a whole, and whoever goes back in a conversation does not wait for the whole text again. A request can have its KV cache written to
+files and read back by name. `WEIGHTS=q8` and `WEIGHTS=q6` run the weights of a GGUF file. The edition for everyday use, with trees of drafts and faster copies
+between RAM and VRAM, is the branch [`hia-vllm-plus`](https://github.com/firelzrd/hiattn/tree/hia-vllm-plus).
+
 ## Pick your tier
 
 `TIER=<name> ./scripts/start.sh`. A tier only sets defaults: any knob you set yourself (`KV`, `ATTN_BACKEND`, `UTIL`,
@@ -526,7 +531,7 @@ docker run -d --name muse-glimmer-vllm --restart no \
 | `TIER` | `fast` | preset for the four knobs below: `fast`, `max-context`, `prefill`, `original` (see "Pick your tier"); a knob you set yourself wins |
 | `KV` | by tier | `int8_per_token_head` (`fast`), `int4_per_token_head` (`max-context`), `auto` = bf16 (`prefill`, `original`); `fp8` also accepted, not measured. The drafter keeps bf16 KV |
 | `ATTN_BACKEND` | by tier | `TRITON_ATTN` (`fast`, `max-context`; what we run int8/int4 KV with), `FLASH_ATTN` (`prefill`), `auto` or empty = vLLM picks (`original`) |
-| `UTIL` | by tier | `--gpu-memory-utilization`: 0.96, `original` 0.92 |
+| `UTIL` | by tier | `--gpu-memory-utilization`: 0.96, `original` 0.92; 0.92 with HIA |
 | `CG_SIZES` | by tier | CUDA graph capture sizes as a JSON list: `[1,2,4,8,16,24,32,48,64,96,128,192,256]`, empty = vLLM's default list (`original`) |
 | `PATCHES` | by tier | `1` = mount the three patched vLLM files (parser cache, prompt-logprob chunk, KV page planning), `0` = stock vLLM files (`original`) |
 | `MAXLEN` | 262144 | max tokens per request |

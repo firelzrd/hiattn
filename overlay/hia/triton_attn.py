@@ -726,6 +726,7 @@ class TritonAttentionImpl(AttentionImpl):
             and query.dtype == torch.bfloat16
             and output.dtype == torch.bfloat16
             and gattn.usable(self, num_actual_tokens, max_seqlen_q, attn_metadata.causal)
+            and not gattn.unread(self)
         ):
             gattn.run(
                 query[:num_actual_tokens],

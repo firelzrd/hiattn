@@ -441,3 +441,82 @@ extern "C" int g_choose_put(const selargs * A, int lo, void * stream) {
     cudaStream_t st = (cudaStream_t) stream;
     g_left<<<32, 256, 0, st>>>(*A); g_take<<<32, 256, 0, st>>>(*A); g_sel<<<1024, 256, 0, st>>>(*A); g_ctl<<<1, 1, 0, st>>>(A->ctl, A->rows, lo); return done("g_choose_put");
 }
+
+// The pool of chunks in VRAM for blocks in RAM (hia.py, Pool.fetch): which are there, which must go, where the kernels find each
+struct fetchargs {
+    const long long * chunks; const int * table;              // [O] different chunks of the text; its blocks
+    long long * where, * owner, * used;                       // slot of a chunk of the cache or -1; [n]: chunk in a slot or -1, time of its last use
+    int * out, * list, * count;                               // place of each chunk for the kernels, by chunk of the text; [2][O] slots to fill and their chunks; how many
+    char * mem; long long stride, clock;                      // the cache, bytes from block to block; time of this load
+    int O, n, per, first, start, step0, step1;                // chunks in a block; first block in RAM; first chunk of the pool; units from block to block, chunk to chunk
+    int blocks, half;                                         // from this number on: blocks in planes (hia_planes.py); bytes of a plane
+    const int * place;                                        // where their planes are: upper and lower bits of the values, then of the keys, in planes from the start of the cache; -1: dropped
+};
+#define AGES 256
+// one block. Slots in use for longest are taken first; those of this load, held and lent ones (their time is not in the past) never
+__global__ void g_fetch(const fetchargs A) {
+    __shared__ int hist[AGES], miss, last, need, part, taken;
+    const int me = threadIdx.x, all = blockDim.x; const long long lo = (long long) A.first * A.per;
+    for (int i = me; i < AGES; i += all) hist[i] = 0;
+    if (me == 0) miss = part = taken = 0;
+    __syncthreads();
+    for (int i = me; i < A.O; i += all) {
+        const long long x = A.chunks[i], c = (long long) A.table[x / A.per] * A.per + x % A.per; if (c < lo) continue;
+        const long long s = A.where[c];
+        if (s >= 0) { if (A.used[s] < A.clock) A.used[s] = A.clock; } else A.list[A.O + atomicAdd(&miss, 1)] = (int) c;
+    }
+    __syncthreads();
+    #define AGE(s) (A.used[s] >= A.clock ? -1 : (int) min(A.clock - A.used[s], (long long) AGES) - 1)
+    for (int s = me; s < A.n; s += all) { const int g = AGE(s); if (g >= 0) atomicAdd(hist + g, 1); }
+    __syncthreads();
+    if (me == 0) { int g = AGES, left = miss; while (left > 0 && g > 0) left -= hist[--g]; last = g; need = left + (g < AGES ? hist[g] : 0); *A.count = miss; }
+    __syncthreads();
+    for (int s = me; s < A.n; s += all) {
+        const int g = AGE(s); if (g < last || (g == last && atomicAdd(&part, 1) >= need)) continue;
+        const int r = atomicAdd(&taken, 1); const long long c = A.list[A.O + r], old = A.owner[s];
+        if (old >= 0) A.where[old] = -1;
+        A.where[c] = s; A.owner[s] = c; A.used[s] = A.clock; A.list[r] = s;
+    }
+    #undef AGE
+    __syncthreads();
+    for (int i = me; i < A.O; i += all) {
+        const long long x = A.chunks[i]; long long c = (long long) A.table[x / A.per] * A.per + x % A.per; if (c >= lo) c = A.start + A.where[c];
+        A.out[x] = (int)(c / A.per * A.step0 + c % A.per * A.step1);
+    }
+}
+// one block per chunk that was missing
+__global__ void g_fill(const fetchargs A) {
+    const int i = blockIdx.x; if (i >= *A.count) return;
+    const int to = A.start + A.list[i], from = A.list[A.O + i]; constexpr int bytes = 64 * 264;
+    float4 * y = (float4 *)(A.mem + to / A.per * A.stride + (long long)(to % A.per) * bytes);
+    if (from / A.per >= A.blocks) {                          // in planes: as split() and join() in hia_planes.py, then int8 with one scale per row
+        __shared__ uint4 par[2][32]; const int t = threadIdx.x, kv = t & 1; const int * at = A.place + 4 * (from / A.per - A.blocks) + (kv ? 0 : 2);
+        const auto plane = [&](int n) { return A.mem + (long long)(n >> 2) * A.stride + (long long)(n & 3) * A.half; };
+        const char * hi = plane(at[0]) , * low = at[1] < 0 ? nullptr : plane(at[1]); const int c = from % A.per;
+        if (t < 64) par[kv][t >> 1] = ((const uint4 *)(hi + A.per * 4096 + c * 512))[t >> 1];
+        __syncthreads();
+        if (t >= 128) return;
+        const __half * lo = (const __half *) par[kv], * step = lo + 128; uint32_t code[2][16]; float top = 0;
+        for (int i = 0; i < 4; i++) {
+            const uint4 w = ((const uint4 *)(hi + c * 4096))[(t >> 1) * 4 + i], l = low ? ((const uint4 *)(low + c * 4096))[(t >> 1) * 4 + i] : make_uint4(0, 0, 0, 0);
+            code[0][4 * i] = w.x; code[0][4 * i + 1] = w.y; code[0][4 * i + 2] = w.z; code[0][4 * i + 3] = w.w; code[1][4 * i] = l.x; code[1][4 * i + 1] = l.y; code[1][4 * i + 2] = l.z; code[1][4 * i + 3] = l.w;
+        }
+        #define HALF(u, d) (code[u][(d) >> 3] >> 4 * ((d) & 7) & 15)
+        #define VALUE(d) __fadd_rn(__fmul_rn(HALF(0, d) * 16 + (low ? (float) HALF(1, d) : 7.5f), __half2float(step[d])), __half2float(lo[d]))    // two roundings, as there
+        for (int d = 0; d < 128; d++) top = fmaxf(top, fabsf(VALUE(d)));
+        const float s = fmaxf(top, 1e-20f) * (1.0f / 127);          // as PyTorch divides by a constant
+        uint32_t * out = (uint32_t *)((char *) y + (t >> 1) * 264 + kv * 132);
+        for (int d = 0; d < 128; d += 4) { uint32_t w = 0; for (int e = 0; e < 4; e++) w |= (uint32_t)((int) rintf(VALUE(d + e) / s) & 255) << 8 * e; out[d >> 2] = w; }
+        #undef VALUE
+        #undef HALF
+        *(float *)(out + 32) = s; return;
+    }
+    const float4 * x = (const float4 *)(A.mem + from / A.per * A.stride + (long long)(from % A.per) * bytes);
+    for (int j = threadIdx.x; j < bytes / 16; j += blockDim.x) y[j] = x[j];
+}
+extern "C" int g_pool_fetch(const fetchargs * A, void * stream) {
+    cudaStream_t st = (cudaStream_t) stream; g_fetch<<<1, 256, 0, st>>>(*A); g_fill<<<A->O, 132, 0, st>>>(*A); return done("g_pool_fetch");
+}
+
+// only the copies: `list` and `count` are given
+extern "C" int g_pool_fill(const fetchargs * A, void * stream) { g_fill<<<A->O, 132, 0, (cudaStream_t) stream>>>(*A); return done("g_pool_fill"); }

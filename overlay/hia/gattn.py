@@ -27,6 +27,11 @@ def usable(impl, rows, max_query_len, causal):
     """INT8 per token and head, 16 query heads per KV head, heads of 128, plain causal or windowed attention."""
     return (rows <= MAX_ROWS and max_query_len <= 16 and causal is True and impl.num_heads == 16 * impl.num_kv_heads and impl.head_size == 128
             and impl.sinks is None and impl.alibi_slopes is None and not impl.logits_soft_cap and impl.chunk_lookback < 0)
+def unread(impl):
+    """Is there the end of a prompt, of 16 tokens or fewer, whose text has blocks in planes? run() would choose what it reads by the queries of
+    its last step, but it has had none, and those there are of another text. It is read as a prompt, which chooses by its own."""
+    from vllm.v1.attention.ops import hia_gen
+    return impl.sliding_window[0] < 0 and any(p[3] and p[4] in hia_gen.hia_ram.halved for p in hia_gen.parts or ())
 def run(q, k, v, out, ks, vs, table, starts, lens, scale, window, first=0):        # first: the place in the step of the first of these sequences
     global _lib
     if _lib is None:
@@ -94,8 +99,8 @@ def prompt(q, k, v, out, ks, vs, table, starts, cells, scale, window, s=0):
     T, H = q.shape[0], k.shape[2]
     lo = max(0, cells - T + 1 - window) if window else 0
     n = cells - lo
-    if hia.usable(n, T, window, H) and not DUMP:
-        from vllm.v1.attention.ops import hia_gen
+    from vllm.v1.attention.ops import hia_gen
+    if hia.usable(n, T, window, H, bool(hia_gen.parts) and hia_gen.parts[s][4] in hia_gen.hia_ram.halved) and not DUMP:
         hia_gen.keep(k, q, s); return hia.prompt(q, hia.Cache(k, v, ks, vs, table[0]), out, n, scale, flash_attn_varlen_func, req=hia_gen.parts[s][4] if hia_gen.parts else None)
     ko, vo = wide(n, H, q.device)
     expand(_lib, q, k, v, ks, vs, table, ko, vo, lo, n)

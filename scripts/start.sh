@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Muse Glimmer 1.5 30B on vLLM, tensor parallel over 2 GPUs, OpenAI API on $PORT.
-# Serves Meta's fractional_q4 INT4 weights exactly through the glimmer_q4 plugin (see README).
+# Serves Meta's fractional_q4 INT4 weights, or the Q8_0 or Q6_K weights of a GGUF file, exactly through the glimmer_q4 plugin (see README).
 #
 #   MODELS=$HOME/models/muse-glimmer-1.5 GPUS=0,1 ./scripts/start.sh
 #   TIER=max-context GPUS=0,1 ./scripts/start.sh
@@ -20,7 +20,8 @@
 #   PORT [8021]       host port
 #   NAME [muse-glimmer-vllm]   container name
 #   MODELS [$HOME/models/muse-glimmer-1.5]   parent of the converted dirs
-#   MODEL_DIR, DRAFT_DIR [$MODELS/VLLM-glimmerq4, $MODELS/VLLM-glimmerq4-assistant]
+#   WEIGHTS [int4]    int4 | q8 | q6: sets the defaults of MODEL_DIR and IMAGES
+#   MODEL_DIR, DRAFT_DIR [$MODELS/VLLM-glimmerq4, VLLM-glimmerq8 or VLLM-glimmerq6, $MODELS/VLLM-glimmerq4-assistant]
 #   IMAGE [pinned vllm/vllm-openai digest]
 #   ACT [a8]          a8 = Meta's trained INT8 activations | a16 = bf16 activations | auto
 #   A8_MIN_M [128]    auto mode: use a8 only for batches with >= this many tokens
@@ -35,7 +36,7 @@
 #                     (trimmed list used by fast/max-context/prefill: [1,2,4,8,16,24,32,48,64,96,128,192,256])
 #   PATCHES [tier]    1 = mount the three patched vLLM files from overlay/ (parser cache,
 #                     prompt-logprob chunk, KV page planning), 0 = stock vLLM files
-#   MAXLEN [262144]   max tokens per request
+#   MAXLEN [524288]   max tokens per request; 262144 without HIA=1
 #   MAX_SEQS [16]     max concurrent sequences
 #   MAX_BATCHED [8192]  max tokens per scheduler step (prefill chunk)
 #   PARSER [muse]     tool + reasoning parser name
@@ -47,11 +48,17 @@
 #                     reading everything (the baseline HIA is compared with); 0 = as without HIA.
 #                     Needs KV=int8_per_token_head and ATTN_BACKEND=TRITON_ATTN (the fast tier); 0 by default without them
 #   HIA_SLOTS [4]     requests that can use HIA while generating at the same time
-#   HIA_RAM [0]       GiB of RAM per GPU for the KV cache of the layers with global attention, used when the VRAM
-#                     is full. The text that fits grows; without HIA, reading it would be very slow
+#   HIA_RAM [9]       GiB of RAM per GPU for the KV cache of the layers with global attention, used when the VRAM
+#                     is full. The text that fits grows; without HIA, reading it would be very slow. 0 = none
 #   HIA_RAM_KEEP [320]  blocks of VRAM that those layers leave to the others
+#   HIA_RAM_SHORT [64]  blocks of RAM to keep unused by keeping long conversations in parts of 4 bits; 0 = off, conversations
+#                    left longest ago are lost as a whole when the RAM is full
+#   HIA_RAM_MODE []  what long conversations give up when memory is short, least read parts first; needs HIA_RAM_SHORT
+#                    above 0 (docs/HIA.md). Empty: uma if CPU and GPU share one memory, else quality. quality: lower 4 bits go to RAM, then the upper ones, then lower ones are
+#                    dropped there; balanced: lower ones to RAM, then upper ones in their place; speed: lower ones are
+#                    dropped, then upper ones go to RAM; uma: they are dropped, nothing moves (one memory for both)
 #   HIA_RAM_POOL []   blocks of VRAM for copies of what was read lately from RAM; empty = 128 + 128 per slot
-#   IMAGES [4]        most images per request; 0 = the vision tower is not loaded, which leaves 2 GiB more
+#   IMAGES [4]        most images per request, 0 with WEIGHTS=q8 or q6; 0 = the vision tower is not loaded, which leaves 2 GiB more
 #   HIA_CTL []        a directory with the files "tokens" and "prompts", which change the settings of a
 #                     running server (for bench/hia)
 # Passed into the container only when set (glimmer_q4 kernel overrides, for experiments):
@@ -68,7 +75,6 @@ IMAGE="${IMAGE:-vllm/vllm-openai@sha256:63a160daa7b2c7eac713d2097c6d84d52d4ccf9a
 P=/usr/local/lib/python3.14/dist-packages
 V=$P/vllm
 MODELS="${MODELS:-$HOME/models/muse-glimmer-1.5}"
-MODEL_DIR="${MODEL_DIR:-$MODELS/VLLM-glimmerq4}"
 DRAFT_DIR="${DRAFT_DIR:-$MODELS/VLLM-glimmerq4-assistant}"
 
 TIER="${TIER:-fast}"
@@ -81,21 +87,22 @@ case "$TIER" in
   *) echo "ERROR: TIER=$TIER (use fast, max-context, prefill or original)"; exit 1 ;;
 esac
 
+WEIGHTS="${WEIGHTS:-int4}"
+case "$WEIGHTS" in
+  q8)   MODEL_DIR="${MODEL_DIR:-$MODELS/VLLM-glimmerq8}"; IMAGES="${IMAGES:-0}" ;;
+  q6)   MODEL_DIR="${MODEL_DIR:-$MODELS/VLLM-glimmerq6}"; IMAGES="${IMAGES:-0}" ;;
+  int4) MODEL_DIR="${MODEL_DIR:-$MODELS/VLLM-glimmerq4}"; IMAGES="${IMAGES:-4}" ;;
+  *) echo "ERROR: WEIGHTS=$WEIGHTS (use q8, q6 or int4)"; exit 1 ;;
+esac
+
 ACT="${ACT:-a8}"
 A8_MIN_M="${A8_MIN_M:-128}"
 GLOBAL_AMAX="${GLOBAL_AMAX:-1}"
 SPEC_K="${SPEC_K:-15}"
 KV="${KV:-$T_KV}"
 ATTN_BACKEND="${ATTN_BACKEND-$T_ATTN}"   # set but empty = vLLM picks
-# On where it works, unless set
-if [ "$KV" = "int8_per_token_head" ] && [ "$ATTN_BACKEND" = "TRITON_ATTN" ]; then HIA="${HIA:-1}"; else HIA="${HIA:-0}"; fi
-case "$HIA" in 0|1|full) ;; *) echo "ERROR: HIA=$HIA (use 0, 1 or full)"; exit 1 ;; esac
-# HIA takes memory that vLLM does not plan for
-if [ "$HIA" = "1" ]; then T_UTIL=0.90; fi
-UTIL="${UTIL:-$T_UTIL}"
 CG_SIZES="${CG_SIZES-$T_CG}"             # set but empty = vLLM's default sizes
 PATCHES="${PATCHES:-$T_PATCHES}"
-MAXLEN="${MAXLEN:-262144}"
 MAX_SEQS="${MAX_SEQS:-16}"
 MAX_BATCHED="${MAX_BATCHED:-8192}"
 EAGER="${EAGER:-0}"
@@ -104,6 +111,17 @@ TIMEOUT="${TIMEOUT:-900}"
 PARSER="${PARSER:-muse}"
 DRYRUN="${DRYRUN:-0}"
 if [ "$ATTN_BACKEND" = "auto" ]; then ATTN_BACKEND=""; fi
+
+# On where they work, unless set
+T_HIA=0; T_RAM=0; T_MAXLEN=262144
+if [ "$KV" = "int8_per_token_head" ] && [ "$ATTN_BACKEND" = "TRITON_ATTN" ]; then T_HIA=1; fi
+HIA="${HIA:-$T_HIA}"
+case "$HIA" in 0|1|full) ;; *) echo "ERROR: HIA=$HIA (use 0, 1 or full)"; exit 1 ;; esac
+# HIA takes memory that vLLM does not plan for
+if [ "$HIA" = "1" ]; then T_UTIL=0.92; T_RAM=9; T_MAXLEN=524288; fi
+HIA_RAM="${HIA_RAM:-$T_RAM}"
+UTIL="${UTIL:-$T_UTIL}"
+MAXLEN="${MAXLEN:-$T_MAXLEN}"
 
 KV_ARGS=()
 DRAFT_KV=""
@@ -129,7 +147,7 @@ ARGS=(
   --gpu-memory-utilization "$UTIL"
   --max-num-seqs "$MAX_SEQS"
   --max-num-batched-tokens "$MAX_BATCHED"
-  --limit-mm-per-prompt "{\"image\":${IMAGES:-4},\"video\":0}"
+  --limit-mm-per-prompt "{\"image\":$IMAGES,\"video\":0}"
   --enable-auto-tool-choice
   --tool-call-parser "$PARSER"
   --reasoning-parser "$PARSER"
@@ -156,6 +174,7 @@ if [ "$PATCHES" = "1" ]; then
 fi
 
 HIA_ARGS=()
+START=()
 if [ "$HIA" != "0" ]; then
   if [ "$KV" != "int8_per_token_head" ] || [ "$ATTN_BACKEND" != "TRITON_ATTN" ]; then
     echo "ERROR: HIA needs KV=int8_per_token_head and ATTN_BACKEND=TRITON_ATTN"; exit 1
@@ -165,23 +184,27 @@ if [ "$HIA" != "0" ]; then
     -v "$D/overlay/hia/hia.py":"$V/v1/attention/ops/hia.py":ro
     -v "$D/overlay/hia/hia_gen.py":"$V/v1/attention/ops/hia_gen.py":ro
     -v "$D/overlay/hia/hia_ram.py":"$V/v1/core/hia_ram.py":ro
+    -v "$D/overlay/hia/hia_planes.py":"$V/v1/core/hia_planes.py":ro
+    -v "$D/overlay/hia/hia_ladder.py":"$V/v1/core/hia_ladder.py":ro
     -v "$D/overlay/hia/hia_rules.py":"$V/v1/core/hia_rules.py":ro
+    -v "$D/overlay/hia/hia_keep.py":"$V/v1/core/hia_keep.py":ro -v "$D/cache/kv":/kv -e VLLM_HIA_KEEP=/kv
     -v "$D/overlay/hia/triton_attn.py":"$V/v1/attention/backends/triton_attn.py":ro
     -v "$D/overlay/hia/model_runner.py":"$V/v1/worker/gpu/model_runner.py":ro
-    -v "$D/cache/hia":/hialib:ro -e VLLM_GATTN_LIB=/hialib/libgattn.so
+    -e VLLM_GATTN_LIB=/hialib/libgattn.so
   )
-  if [ "$HIA" != "1" ] && [ "${HIA_RAM:-0}" != "0" ]; then echo "HIA_RAM needs HIA=1" >&2; exit 1; fi
+  ARGS+=(--enable-prompt-tokens-details)        # how much of a prompt was found in the cache
+  if [ "$HIA" != "1" ] && [ "$HIA_RAM" != "0" ]; then echo "HIA_RAM needs HIA=1" >&2; exit 1; fi
   if [ "$HIA" = "1" ]; then
     HIA_ARGS+=(-e VLLM_HIA_PP_MIN="${VLLM_HIA_PP_MIN:-auto}" -e VLLM_HIA_PP_READ="${VLLM_HIA_PP_READ:-640,2048}"
                -e VLLM_HIA_TG="${VLLM_HIA_TG:-auto,768,4096,8}" -e VLLM_HIA_TG_SLOTS="${HIA_SLOTS:-4}"
                -v "$D/overlay/hia/calibrate.py":/hia/calibrate.py:ro --entrypoint python3)
     START=(/hia/calibrate.py)      # measures what is "auto", then runs vllm serve
-    if [ "${HIA_RAM:-0}" != "0" ]; then
-      HIA_ARGS+=(-e VLLM_HIA_RAM="$HIA_RAM" -e VLLM_HIA_RAM_KEEP="${HIA_RAM_KEEP:-320}" -e VLLM_HIA_RAM_POOL="${HIA_RAM_POOL:-}")
+    if [ "$HIA_RAM" != "0" ]; then
+      HIA_ARGS+=(-e VLLM_HIA_RAM="$HIA_RAM" -e VLLM_HIA_RAM_KEEP="${HIA_RAM_KEEP:-320}" -e VLLM_HIA_RAM_POOL="${HIA_RAM_POOL:-}"
+                 -e VLLM_HIA_RAM_SHORT="${HIA_RAM_SHORT:-64}" -e VLLM_HIA_RAM_MODE="${HIA_RAM_MODE:-}")
     fi
     if [ -n "${HIA_CTL:-}" ]; then
       HIA_ARGS+=(-v "$(cd "$HIA_CTL" && pwd)":/ctl:ro -e VLLM_HIA_TG_CTL=/ctl/tokens -e VLLM_HIA_CTL=/ctl/prompts)
-      ARGS+=(--enable-prompt-tokens-details)      # bench/hia checks that a kept KV cache is found again
     fi
   fi
 fi
@@ -200,6 +223,7 @@ RUN=(
   -v "$D/overlay/glimmer_q4":"$P/glimmer_q4":ro
   -v "$D/overlay/glimmer_q4-0.1.dist-info":"$P/glimmer_q4-0.1.dist-info":ro
   -v "$D/overlay/muse_glimmer.py":"$V/model_executor/models/muse_glimmer.py":ro
+  -v "$D/cache/hia":/hialib:ro -e GLIMMER_GEMM6_LIB=/hialib/libgemm6.so
   ${PATCH_MOUNTS[@]+"${PATCH_MOUNTS[@]}"}
   ${HIA_ARGS[@]+"${HIA_ARGS[@]}"}
   -v "$D/cache/dotcache":/root/.cache
@@ -208,22 +232,25 @@ RUN=(
   "$IMAGE" ${START[@]+"${START[@]}"} "${ARGS[@]}"
 )
 
-SUMMARY="TIER=$TIER ACT=$ACT SPEC_K=$SPEC_K KV=$KV ATTN=${ATTN_BACKEND:-auto} UTIL=$UTIL CG=${CG_SIZES:-default} PATCHES=$PATCHES MAXLEN=$MAXLEN EAGER=$EAGER HIA=$HIA"
+SUMMARY="TIER=$TIER WEIGHTS=$WEIGHTS ACT=$ACT SPEC_K=$SPEC_K KV=$KV ATTN=${ATTN_BACKEND:-auto} UTIL=$UTIL CG=${CG_SIZES:-default} PATCHES=$PATCHES MAXLEN=$MAXLEN EAGER=$EAGER HIA=$HIA HIA_RAM=$HIA_RAM"
 if [ "$DRYRUN" = "1" ]; then
   echo "# $SUMMARY"
   printf '%q ' "${RUN[@]}"; echo
   exit 0
 fi
 
-test -f "$MODEL_DIR/model-vision-bf16.safetensors" || { echo "ERROR: $MODEL_DIR is not converted (run convert.py, see README)"; exit 1; }
+test -f "$MODEL_DIR/model-vision-bf16.safetensors" || { echo "ERROR: $MODEL_DIR is not converted (see README, and docs/HIA.md for WEIGHTS=q8 and q6)"; exit 1; }
+free=$(awk '/^MemAvailable/ {print int($2 / 1048576)}' /proc/meminfo)
+if [ "$free" -lt $(( ${HIA_RAM%.*} * 2 + 8 )) ]; then echo "ERROR: ${free} GiB of RAM free, too little for HIA_RAM=$HIA_RAM on each of 2 GPUs and the server"; exit 1; fi
 IFS=, read -r -a GPU_LIST <<< "$GPUS"
 for g in "${GPU_LIST[@]}"; do
   used=$(nvidia-smi --id="$g" --query-gpu=memory.used --format=csv,noheader,nounits | tr -d ' ')
   if [ "${used:-0}" -gt 1000 ]; then echo "ERROR: GPU $g has ${used} MiB in use"; exit 1; fi
 done
 
-mkdir -p "$D/cache/dotcache" "$D/cache/triton"
-if [ "$HIA" != "0" ] && [ ! "$D/cache/hia/libgattn.so" -nt "$D/overlay/hia/gattn.cu" ]; then "$D/scripts/build_hia.sh"; fi
+mkdir -p "$D/cache/dotcache" "$D/cache/triton" "$D/cache/hia" "$D/cache/kv"
+if [ "$HIA" != "0" ] && [ ! "$D/cache/hia/libgattn.so" -nt "$D/overlay/hia/gattn.cu" ]; then "$D/scripts/build_hia.sh" hia/gattn; fi
+if [ "$WEIGHTS" = "q6" ] && [ ! "$D/cache/hia/libgemm6.so" -nt "$D/overlay/glimmer_q4/gemm6.cu" ]; then "$D/scripts/build_hia.sh" glimmer_q4/gemm6; fi
 if docker ps -a --format '{{.Names}}' | grep -qx "$NAME"; then docker rm -f "$NAME" >/dev/null; fi
 
 "${RUN[@]}" >/dev/null

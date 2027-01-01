@@ -7,7 +7,7 @@ paper and the versions for other engines: [github.com/firelzrd/hiattn](https://g
 ## Use
 
 ```sh
-./scripts/start.sh                                                      # contexts up to 262,144 tokens
+./scripts/start.sh                                                      # contexts up to 524,288 tokens
 HIA_SLOTS=1 MAXLEN=1048576 MAX_SEQS=4 UTIL=0.80 ./scripts/start.sh         # up to 1,048,576
 HIA=0 ./scripts/start.sh                                                # without HIA
 ```
@@ -22,21 +22,24 @@ start builds the kernels with the `nvcc` of the image (`scripts/build_hia.sh`), 
 | `VLLM_HIA_TG` | `auto,768,4096,8` | generation: tokens from which it is used (`auto`: measured at the start, below), chunks opened, clusters read, steps between two choices |
 | `VLLM_HIA_PP_MIN` | `auto` | tokens from which prompts use it (`auto`: measured at the start, below); `0`: never |
 | `VLLM_HIA_PP_READ` | `640,2048` | prompts: chunks opened, clusters read, for every piece of 128 tokens |
-| `HIA_RAM` | `0` | GiB of RAM per GPU for the KV cache of the 13 layers, used when the VRAM is full (below); only with `HIA=1` |
+| `HIA_RAM` | `9` | GiB of RAM per GPU for the KV cache of the 13 layers, used when the VRAM is full (below); only with `HIA=1` |
 | `HIA_RAM_KEEP` | `320` | blocks of VRAM that these layers leave to the others |
 | `HIA_RAM_POOL` | 128 + 128 per slot | blocks of VRAM for copies of what was read lately from RAM |
+| `HIA_RAM_SHORT` | `64` | with `HIA_RAM`: long conversations give up precision step by step when memory is short (below); so many blocks of RAM are kept unused; `0`: off, they are lost as a whole |
+| `HIA_RAM_MODE` | | with `HIA_RAM_SHORT`: the order of the steps, `quality`, `balanced`, `speed` or `uma` (below); empty: `uma` if CPU and GPU share one memory, else `quality` |
 | `VLLM_HIA_RAM_PARK` | `128` | with `HIA_RAM`: blocks of VRAM to keep unused by moving what waiting conversations have there to RAM; `0`: nothing moves, it is lost (to change it, set it in the container) |
 | `VLLM_HIA_PP_TURNS` | `8` | with `HIA_RAM`: steps for the other requests after every 8,192 tokens of a prompt; `0`: as in vLLM (to change it, set it in the container) |
-| `IMAGES` | `4` | images per request; `0` does not load the vision tower and leaves 2 GiB more for the KV cache |
-| `UTIL` | `0.90` with `HIA=1` | HIA takes memory that vLLM does not plan for: leave room |
+| `WEIGHTS` | `int4` | `int4`: Meta's. `q8` and `q6`: of a GGUF file (below) |
+| `IMAGES` | `4`, `0` with `WEIGHTS=q8` or `q6` | images per request; `0` does not load the vision tower and leaves 2 GiB more for the KV cache |
+| `UTIL` | `0.92` with `HIA=1` | HIA takes memory that vLLM does not plan for: leave room. On our machine 0.92 held with Q8, Q6, INT4, and INT4 with images, three times each: four conversations of 260,000 tokens, eight short chats and, with images, 16 large ones at once; 498 MiB per GPU were left at least. With Q8, 0.93 ran out of memory once |
 
-`auto` times one layer with full attention and with HIA at two lengths and uses HIA from where it is faster. The result is kept for the next
-start (`cache/dotcache/hia-calibration.json`). On two RTX 3090s with Q8 weights it chose 56,320 for generation and 45,056 for prompts, in
-12 s. By hand we had chosen 61,440 and 57,344; the results below were measured with those.
+`auto` times one layer with full attention and with HIA at two lengths and uses HIA from where it is faster. It takes about 6 s for each of the two,
+and the result is kept for the next start (`cache/dotcache/hia-calibration.json`). On our RTX 3090s: generation from 54,272 to 56,320 tokens,
+prompts from 44,032 to 47,104. By hand we had chosen 61,440 and 57,344; the results below were measured with those.
 
 ### Q8 weights
 
-The same server runs the Q8_0 weights of a GGUF file. All files are in
+The same server runs the Q8_0 weights of a GGUF file with `WEIGHTS=q8`. All files are in
 [Muse-Glimmer-1.5-30B-Q8-HIA](https://huggingface.co/firelzrd/Muse-Glimmer-1.5-30B-Q8-HIA). The codes and scales are copied, not quantized again; the drafter stays
 INT4. The converter runs on the host (Python with `numpy`, `torch`, `gguf` and `safetensors`). It needs the converted INT4
 checkpoint and writes a new directory, which must not exist yet and must be on the same filesystem (hard links).
@@ -44,10 +47,34 @@ checkpoint and writes a new directory, which must not exist yet and must be on t
 ```sh
 export MODELS=$HOME/models/muse-glimmer-1.5
 python3 convert_q8.py muse-glimmer-1.5-30b-Q8_0.gguf $MODELS/VLLM-glimmerq4 $MODELS/VLLM-glimmerq8
-MODEL_DIR=$MODELS/VLLM-glimmerq8 IMAGES=0 HIA_SLOTS=1 HIA_RAM=3 MAXLEN=1048576 MAX_SEQS=4 ./scripts/start.sh
+WEIGHTS=q8 ./scripts/start.sh
 ```
 
-The weights take about 5 GiB more per GPU than INT4, so that long contexts need `IMAGES=0` or `HIA_RAM` (below).
+The Q8 weights take about 5 GiB more per GPU than INT4, so that long contexts need `IMAGES=0` or `HIA_RAM` (below).
+
+### Q6 weights
+
+`WEIGHTS=q6` takes the Q6_K weights of a GGUF file. The same script converts them, again without another quantization:
+
+```sh
+python3 convert_q8.py Muse-Glimmer-1.5-30B-Q6_K.gguf $MODELS/VLLM-glimmerq4 $MODELS/VLLM-glimmerq6
+WEIGHTS=q6 ./scripts/start.sh             # text only
+WEIGHTS=q6 IMAGES=4 ./scripts/start.sh    # with images, 864 blocks in place of 2,240 in VRAM
+```
+
+Against Q8 they take 2.8 GiB less per GPU, which goes to the KV cache: 2,240 blocks of 448 tokens in place of 1,168 with the default
+settings. Two RTX 3090s, tokens per second, measured:
+
+| | Q6 | Q8 |
+|---|---|---|
+| Code, one request | 173 | 173 |
+| English prose | 74 to 77 | 79 to 83 |
+| Japanese prose | 59 | 57 to 58 |
+| Reading 26,500 tokens | 2,769 | 2,725 |
+
+The quality was compared in llama.cpp with the same GGUF file. Q6_K chose the same next token as Q8_0 at 97 to 98% of the places of Japanese
+text, code and a text of 32,000 tokens; the perplexity was 0.3 to 0.8% higher. Of 43 hard programming problems Q6_K solved 29, Q8_0
+31 and INT4 24.
 
 ## How it works
 
@@ -89,14 +116,45 @@ blocks, once the VRAM is used up except for `HIA_RAM_KEEP` blocks; the other lay
   (simulated, `tests/test_hia_order_cpu.py`).
 - The chunks opened lately stay in a pool in VRAM, so that a choice copies only what is new from RAM. The results are the
   same, bit for bit, as without the pool (`tests/gpu_hia_ram.py`).
+- One GPU kernel finds which of the opened chunks are missing, drops those left longest ago, and copies the new ones. As many small
+  operations this kept the CPU busy: a choice of all 13 layers took 18 ms per request at 250k tokens, and takes 7 ms now.
 - Full attention can read this memory too, but it reads all of it in every step: 402 ms per step at 119k tokens with all
   cells of these layers in RAM, against 36 ms in VRAM.
+
+### When memory is short: parts of 4 bits
+
+A long conversation is not lost as a whole when memory runs out (`HIA_RAM_SHORT=0` turns this off). Nothing changes while memory suffices. Then its
+whole blocks are split: each of the 13 layers of a block has four parts, the upper and lower 4 bits of its values and of its keys, and each part
+moves or is dropped on its own. The kernels read the parts where they are; the upper half alone is the code with 4 bits.
+
+| `HIA_RAM_MODE` | VRAM short | RAM short | last |
+|---|---|---|---|
+| `quality` | lower halves to RAM, then upper ones | lower halves of what is in RAM as a whole are dropped | only summaries stay |
+| `balanced` | lower halves to RAM, then upper ones, in the place of their lower ones | the same | the same |
+| `speed` | lower halves are dropped, then upper ones go to RAM | the same | the same |
+| `uma` | lower halves are dropped, nothing moves | the same | the same |
+
+- What generation opened least goes first, counted per layer in powers of two; among equals, what was opened longest ago in that layer, or written, if it
+  never was. Values go before keys, which follow one power of two later. Being read by a prompt counts once, however often.
+- When the RAM is short, what is in VRAM keeps its precision: only parts whose upper half is in RAM too lose the lower one.
+- Pruned: only the summaries of a part stay, an eighth of its 8 bits, which HIA uses for all it does not open. Its chunks are never opened again, and their cells count as
+  unread. The first block of a text is never pruned, nor so many blocks of a conversation and layer that fewer than 1.25 times the chunks
+  that a choice opens would be left. Only when nothing can be pruned any more is the conversation left longest ago given up.
+- Running conversations are split too, except for their last blocks. Only HIA can read them then, so they have one of the `HIA_SLOTS`; others that
+  need parts which are pruned wait for a slot. Without one, blocks with 4 or 8 bits are put together again.
+- Sliding windows, the drafter, conversations too short for HIA and short beginnings that several conversations share are never split.
+- Simulated without a GPU (`tests/test_short_cpu.py`, memory for 7 conversations of 130k): 16 of them, two rounds, no conversation was read again.
+- Measured with Q8 in the branch `hia-vllm-plus`, 1488 blocks in VRAM and 1.5 GiB of RAM per GPU, 12 conversations of 61k that go on for five turns, the last one four at once: at most 513 tokens were read again,
+  a reply took 1.1 to 1.7 s, 3.6 to 4.5 s with four at once, and all 240 codes were right in each of the four modes. With `HIA_RAM_SHORT=0` each was read again, and a reply took 25 s.
+- With the default memory and nothing to shrink, replies were the same to the letter as with `HIA_RAM_SHORT=0`, at the same speed.
+- There is a limit: what a choice may open stays, so a conversation of 61k cannot be pruned, only go down to 4 bits, and its windows, about 50 blocks, never
+  shrink. With 0.5 GiB of RAM 6 conversations of 61k were lost as before (simulated). More RAM is better than more steps.
 
 ### Going back in a conversation: another reply, a changed message
 
 Thirty-nine of the layers and the drafter only have the last 2,048 tokens. When a conversation goes on, these windows move on with it, and what
-the global layers still have is of no use without them: whoever then changed a long first message had the whole text read again, and so, when memory was
-short, had others who went back. So the windows are kept at some earlier places, too, in RAM as soon as a reply is done:
+the global layers still have is of no use without them: whoever then changed an earlier message had the whole text read again. So the windows
+are kept at some earlier places, too, in RAM as soon as a reply is done:
 
 - at the ends of prompts, where nearly everyone goes back to: the last four, and before them so many that going back costs at most half the
   distance from there to the end again (base 1.5, `ENDS`);
@@ -106,21 +164,44 @@ One place takes 47 to 57 blocks of 1.6 MiB per GPU at the end of a prompt (15 fo
 15 inside one; neighbours share them. All places together get at most a quarter of the memory (`SHARE`); above that, those go first whose loss costs
 least, as if the bases grew.
 
-When memory is short they are given up before a conversation is, those of the conversations left longest ago first. What may take a place in RAM is
-decided in one file without any code of the server, `overlay/hia/hia_rules.py`: a place to go back to never costs a conversation, and nothing moves
-early if the next step needs the VRAM. `tests/test_rules_cpu.py` goes through every state, `tests/test_back_cpu.py` plays conversations in which
-someone goes back. All this is part of `HIA_RAM`; without it, vLLM keeps what the VRAM still holds.
+When memory is short they are given up before a conversation is, those of the conversations left longest ago first. All decisions are in one
+file without any code of the server, `overlay/hia/hia_rules.py`: what gives way, in which order (lower halves, places that cost little, summaries for
+old text, the other places, and only then a whole conversation), and what may take a place in RAM (a place to go back to never costs a
+conversation, and nothing moves early if the next step needs the VRAM). `tests/test_rules_cpu.py` goes through every state.
 
-Measured with Q8, `UTIL=0.92 IMAGES=0`, conversations of 61k tokens after seven turns, each way in all conversations in turn: time of a reply.
+Measured with Q8, `UTIL=0.92`, conversations of 61k loaded from files, each way in all conversations in turn: tokens read again (at most, per conversation) and time of a reply:
 
-| | 3 conversations, `HIA_RAM=9` | 8, `HIA_RAM=3` | without such places |
-|---|---|---|---|
-| goes on, another reply | 0.7 to 1.9 s | 0.8 to 3.7 s | the same |
-| 2, 3 or 4 messages back | 0.8 to 1.8 s | 0.9 to 2.4 s | the same |
-| long first message changed about 500 tokens before its end | 1.5 to 2.1 s | 2.1 to 4.1 s | 24.6 to 25.0 s |
-| the same, about 2,000 tokens before its end | 1.8 to 2.9 s | 1.8 to 5.2 s | 24.0 to 24.6 s |
+| | 10 conversations, `HIA_RAM=3` | 12, `HIA_RAM=1.5`, all the memory holds |
+|---|---|---|
+| goes on, another reply, last message changed | 460, 1.1 to 2.2 s | 460, 1.1 to 2.7 s |
+| message before changed | 420, 1.2 to 1.6 s | 420, 1.1 to 1.9 s |
+| last words of the long first message changed | 407, 1.3 to 1.8 s | 6 of 12 as a whole (25 s), the others 1.0 s and more |
 
-What the memory cannot hold is still read again: in the simulation with `HIA_RAM=3`, ten conversations of 61k that go back one after the other.
+In the branch `hia-vllm-plus`, with the default memory, four conversations of 247,000 tokens: each of these ways to go back read at most 224 tokens again and took 1.3 to 2.2 s, instead of 112 to 117 s
+for the whole text. The same after a restart, with a conversation loaded from its files for a prompt whose last words had been changed.
+
+## KV cache in files, by name
+
+A request can ask that the KV cache of its prompt is written to files when it ends, and a later one, also after a restart of the server,
+that it is put back:
+
+```
+"vllm_xargs": {"kv_save": "book"}      # in the body of a chat completion
+"vllm_xargs": {"kv_load": "book"}      # the same prompt again, or one that goes on from it
+```
+
+Only what a request names is written, and there is nothing to switch on and no buffer that is held between. The files are in `cache/kv`
+(or where this link leads), three per name.
+
+- The prompt is found up to its last whole block of 448 tokens; the few tokens after it are read. `cached_tokens` in the usage tells how many.
+- Some chat templates, that of this model too, begin with the date of the day. On another day the prompt differs from its first words on, and nothing of the files fits, unless the
+  request sets the date it was saved with: `"chat_template_kwargs": {"current_date": "2026-12-31"}`. The clock of the container is UTC.
+- What is not found is read as ever: a wrong name, other weights, no room or a full disk leave a line in the log, and the request is answered.
+- Measured with Q8, the server restarted between: 192,392 tokens are loaded in 1.9 s, and a reply with 20 codes from the text is complete after 5.2 s,
+  84 s without the files. The replies were the same as before the restart.
+- Other requests wait while files are written or read: 5 s and 2 s for these 192,392 tokens, which take 1.6 GB.
+- **Nothing deletes the files**, and saving under a name replaces what was there. They hold the KV cache of what was read, so treat them like the texts
+  themselves. Whoever can send requests can also save and load by name; no name leads out of the directory.
 
 ## Results
 
@@ -209,7 +290,9 @@ about codes that are not, answered at once without reasoning (`logp`: of the rig
 ## Limits
 
 - Only for this model and recipe: 16 query heads per KV head on each GPU, 128 dimensions per head, int8 per token and head.
-- Requests beyond `HIA_SLOTS` generate with full attention. Long requests get the slots before short ones, whatever came first. While a long prompt is read, the other requests get a few tokens per
+- Requests beyond `HIA_SLOTS` generate with full attention. Long requests get the slots before short ones, whatever came first.
+  Before, short chats that came first pushed long ones out: four conversations of 260,000 tokens beside eight short chats wrote 3.2 to 3.6 tokens per
+  second each, now 27.6 (Q8, measured). While a long prompt is read, the other requests get a few tokens per
   step of up to `MAX_BATCHED` prompt tokens: with Q8 they paused for up to 5.6 s.
 - The output is an approximation, and depends on when a choice was made: the same request can give another text.
 - The settings were chosen on this model and two RTX 3090s. Only the lengths from which HIA is used are measured at the start.
