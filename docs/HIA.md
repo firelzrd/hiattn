@@ -59,7 +59,7 @@ The Q8 weights take about 5 GiB more per GPU than INT4, so that long contexts ne
 ```sh
 python3 convert_q8.py Muse-Glimmer-1.5-30B-Q6_K.gguf $MODELS/VLLM-glimmerq4 $MODELS/VLLM-glimmerq6
 WEIGHTS=q6 ./scripts/start.sh             # text only
-WEIGHTS=q6 IMAGES=4 ./scripts/start.sh    # with images, which leaves less VRAM for the KV cache
+WEIGHTS=q6 IMAGES=4 ./scripts/start.sh    # with images, 1,328 blocks in place of 2,704 in VRAM
 ```
 
 Against Q8 they take 2.8 GiB less per GPU, which goes to the KV cache: 2,704 blocks of 448 tokens in place of 1,632 with the default
