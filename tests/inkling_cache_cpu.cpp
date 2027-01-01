@@ -146,7 +146,7 @@ int main() {
     {
         fresh(h, 1);
         conv(h, 0, 1600);
-        set_headroom(8.0);
+        set_headroom(4.0);   // (more than a small host has free: the archive was refused and tmp.store empty)
         run_all(h, B);   // entry A (1,600 rows), the slot shares it (prov)
         Handle tmp;
         tmp.e = h.e;
@@ -184,9 +184,9 @@ int main() {
     set_headroom(4.0);
     run_all(h, B);   // entry of slot 0
     conv(h, 1, 2048, 7000);
-    qe_archive_more(&h, B);   // partial of slot 1
+    qe_archive_more(&h, 4 * B);   // partial of slot 1: 256 MiB
     const bool had = h.arch_slot == 1 && h.store.size() == 1;
-    set_headroom(-0.5);   // MemAvailable now 0.5 GiB below the margin
+    set_headroom(-0.12);   // MemAvailable now 0.12 GiB below the margin
     qe_mem_guard(&h);
     check("review2 M1: mem_guard drops the partial first, the stored entry stays", had && h.arch_slot == -1 && h.store.size() == 1,
           "store " + std::to_string(h.store.size()) + " arch_slot " + std::to_string(h.arch_slot));
@@ -214,7 +214,8 @@ int main() {
           "r " + std::to_string(r) + " store " + std::to_string(h.store.size()));
 
     // T10 [ink-archprot]: a start's eviction archive never drops the entry the start restores
-    for (int protect = 0; protect < 2; protect++) {
+    // (protect 2: the start fails after it)
+    for (int protect = 0; protect < 3; protect++) {
         fresh(h, 2);
         conv(h, 0, 1024, 1);   // A: 256 MiB, archived, then its slot evicted (only the store holds it)
         set_headroom(4.0);
@@ -228,18 +229,29 @@ int main() {
         for (int i = 0; i < 20; i++) a2.push_back(50000 + i);
         if (protect) srv_protect_begin(h, a2.data(), (int)a2.size());
         r = srv_archive_slot(h, 1);   // the start evicts B (a synchronous archive)
-        if (protect) srv_protect_end(h);
-        bool has_a = false;
+        bool has_a = false, has_b = false;
         for (const Entry& e : h.store) has_a |= e.toks == a;
-        if (protect)
-            check("archprot: B's eviction archive does not drop A (B not stored)", r == -1 && has_a, "r " + std::to_string(r));
+        const bool there = has_a;   // when the start restores it
+        const std::vector<int> bt = h.s[1].toks;
+        h.s[1].toks.clear();
+        h.s[1].cap = 0;
+        if (protect == 1) conv(h, 1, 1024, 1);   // A restored to the slot
+        if (protect) srv_protect_end(h);
+        has_a = false;
+        for (const Entry& e : h.store) has_a |= e.toks == a, has_b |= e.toks == bt;
+        const size_t cap = (size_t)(2100.0 * RB);
+        if (protect == 1)
+            check("archprot: B's eviction archive does not drop A before its restore; B is stored, A's copy goes after it",
+                  there && r == 1 && has_b && !has_a && h.store_bytes <= cap, "r " + std::to_string(r));
+        else if (protect == 2)
+            check("archprot: a start that failed keeps A", there && has_a && h.store_bytes <= cap, "r " + std::to_string(r));
         else
             check("archprot: without the protection the same archive drops A (the case it fixes)", r == 1 && !has_a,
                   "r " + std::to_string(r));
         unsetenv("QE_KV_ARCHIVE_GB");
     }
 
-    // T11 (archprot review H1): a refused victim archive drops nothing (A protected, C another conversation)
+    // T11 (archprot review H1): a victim archive next to the protected A and another conversation C
     {
         fresh(h, 3);
         set_headroom(4.0);
@@ -258,14 +270,44 @@ int main() {
         for (int i = 0; i < 20; i++) a2.push_back(50000 + i);
         srv_protect_begin(h, a2.data(), (int)a2.size());
         r = srv_archive_slot(h, 1);
+        bool has_a = false, has_b = false, has_c = false;
+        for (const Entry& e : h.store) has_a |= e.toks == a;
+        const std::vector<int> bt = h.s[1].toks;
+        conv(h, 1, 900, 1);   // A restored to the slot, up to its last prompt's end: the reply comes back without its reasoning
         srv_protect_end(h);
-        bool has_a = false, has_c = false;
-        for (const Entry& e : h.store) {
-            has_a |= e.toks == a;
-            has_c |= e.toks == c;
-        }
-        check("T11: refused victim keeps C", r == -1 && has_a && has_c, "r " + std::to_string(r) + " has_a " +
-              std::to_string(has_a) + " has_c " + std::to_string(has_c) + " store " + std::to_string(h.store.size()));
+        for (const Entry& e : h.store) has_b |= e.toks == bt, has_c |= e.toks == c;
+        check("T11: no conversation is lost: A restored, B and C stored", r == 1 && has_a && has_b && has_c, "r " + std::to_string(r) +
+              " has_a " + std::to_string(has_a) + " has_b " + std::to_string(has_b) + " has_c " + std::to_string(has_c));
+        // the protection is set again in the middle of a start: nothing goes before its end
+        fresh(h, 2);
+        unsetenv("QE_KV_ARCHIVE_GB");
+        conv(h, 0, 1024, 1);
+        srv_archive_slot(h, 0, 0, true);
+        h.s[0].toks.clear();
+        h.s[0].cap = 0;
+        conv(h, 1, 1024, 7000);
+        setenv("QE_KV_ARCHIVE_GB", std::to_string((1100.0 * RB) / 1073741824.0).c_str(), 1);
+        srv_protect_begin(h, a2.data(), (int)a2.size());
+        srv_archive_slot(h, 1);
+        srv_protect_begin(h, a2.data(), (int)a2.size(), 1, true);
+        check("T11: set again during a start, both stay", h.store.size() == 2, "store " + std::to_string(h.store.size()));
+        srv_protect_end(h);
+        unsetenv("QE_KV_ARCHIVE_GB");
+        // a victim that does not fit even so is refused, and drops nothing
+        fresh(h, 3);
+        conv(h, 2, 256, 30000);
+        srv_archive_slot(h, 2, 0, true);
+        setenv("QE_KV_ARCHIVE_GB", std::to_string((2000.0 * RB) / 1073741824.0).c_str(), 1);
+        conv(h, 2, 1024, 1);
+        h.s[1].toks.clear();
+        h.s[1].cap = 0;
+        conv(h, 0, 6000, 100000);
+        const size_t was = h.store.size();
+        srv_protect_begin(h, c.data(), (int)c.size());
+        r = srv_archive_slot(h, 0);
+        check("T11: a victim larger than the store is refused and drops nothing", r == -1 && h.store.size() == was,
+              "r " + std::to_string(r) + " store " + std::to_string(h.store.size()));
+        srv_protect_end(h);
         unsetenv("QE_KV_ARCHIVE_GB");
     }
 
@@ -340,6 +382,8 @@ int main() {
         srv_protect_begin(h, x.data(), (int)x.size(), own, true);
         const bool on = h.protect_on;
         r = srv_archive_slot(h, 1);
+        h.s[1].toks.clear();   // Y's slot goes to the start
+        h.s[1].cap = 0;
         srv_protect_end(h);
         bool has_y = false;
         for (const Entry& e : h.store) has_y |= e.toks.size() == 1024 && e.toks[0] == 9000;
@@ -347,8 +391,8 @@ int main() {
             check("T14: start on the source slot itself: no fallback, Y stored", !on && r == 1 && has_y,
                   "protect_on " + std::to_string(on) + " r " + std::to_string(r) + " has_y " + std::to_string(has_y));
         else
-            check("T14: start on another slot (slot 0 evictable): fallback X2 protected, Y refused", on && r == -1 && !has_y,
-                  "protect_on " + std::to_string(on) + " r " + std::to_string(r));
+            check("T14: start on another slot (slot 0 evictable): fallback X2 protected, Y stored, X2's copy goes", on && r == 1 &&
+                  has_y && h.store.size() == 1 && h.s[0].held() == 1024, "protect_on " + std::to_string(on) + " r " + std::to_string(r));
         unsetenv("QE_KV_ARCHIVE_GB");
     }
 
@@ -405,6 +449,188 @@ int main() {
         check("M2: nothing to pick", pause_pick({}, 0, ad, rows, 0, 10, P) == -1);
     }
 
+    // places to go back to (places.h)
+    {
+        auto blob = [](size_t n) { return std::make_shared<std::vector<unsigned char>>(n, 3); };
+        auto at = [](const Places& v) {
+            std::string r;
+            for (const Place& x : v) r += std::to_string(x.p) + " ";
+            return r;
+        };
+        check("P1: stops of a long prompt", places_next(0, 0, 100000) == 34464 && places_next(0, 34464, 100000) == 91808 &&
+              places_next(0, 91808, 100000) == 98976 && places_next(0, 98976, 100000) == 0);
+        check("P1: one stop below 32768 new tokens", places_next(0, 0, 25000) == 20904 && places_next(0, 20904, 25000) == 0 &&
+              places_next(80000, 80000, 100000) == 95904);
+        check("P1: a short prompt, and a short new part, have none", places_next(0, 0, 5000) == 0 && places_next(99000, 99000, 100000) == 0);
+        Places v;
+        for (int p = 1000; p < 100000; p += 1000) places_add(v, Place{p, blob(1)}, 100000, 5);
+        check("P2: at growing distances from the end", v.size() == 5 && v[1].p - v[0].p > v[4].p - v[3].p && v[4].p >= 98000, at(v));
+        places_cut(v, v[2].p);
+        check("P2: cut with the sequence", v.size() == 3);
+
+        unsetenv("QE_KV_ARCHIVE_GB");
+        set_headroom(4.0);
+        fresh(h, 2);
+        conv(h, 0, 1024);
+        h.s[0].places = {Place{300, blob(8 << 20)}, Place{700, blob(8 << 20)}};
+        std::vector<int> ids = h.s[0].toks;
+        ids[800] = -5;   // a change after the second place
+        ids.resize(900);
+        Source b = srv_source(h, 1, false, ids.data(), 900);
+        check("P3: a changed message starts at the place before it", b.c == 700 && b.rows_slot == 0, std::to_string(b.c));
+        srv_archive_slot(h, 0, 0, true);
+        h.s[0] = Slot{};
+        b = srv_source(h, 1, false, ids.data(), 900);
+        check("P3: and from the store", b.c == 700 && b.entry == 0 && b.rows_entry == 0, std::to_string(b.c));
+        srv_apply(h, 1, b, ids.data());
+        check("P3: the places before it come along", at(h.s[1].places) == "300 700 ", at(h.s[1].places));
+        ids[500] = -6;
+        b = srv_source(h, 0, false, ids.data(), 900);
+        check("P3: never past a change", b.c == 300, std::to_string(b.c));
+
+        // the next turn replaces the stored one, whose prompt end stays as a place
+        fresh(h, 1);
+        conv(h, 0, 512);
+        h.s[0].snap_toks.assign(h.s[0].toks.begin(), h.s[0].toks.begin() + 400);
+        h.s[0].snap.assign(1 << 20, 1);
+        srv_archive_slot(h, 0, 0, true);
+        conv(h, 0, 1024);
+        h.s[0].snap_toks.assign(h.s[0].toks.begin(), h.s[0].toks.begin() + 900);
+        h.s[0].snap.assign(1 << 20, 1);
+        srv_archive_slot(h, 0, 0, true);
+        check("P4: one entry, the older prompt end is a place", h.store.size() == 1 && at(h.store[0].places) == "400 ",
+              std::to_string(h.store.size()) + " " + at(h.store.empty() ? Places{} : h.store[0].places));
+
+        // the store is full: places go, no conversation does
+        fresh(h, 3);
+        setenv("QE_KV_ARCHIVE_GB", std::to_string((3 * 256.0 * RB + (52 << 20)) / 1073741824.0).c_str(), 1);
+        for (int j = 0; j < 3; j++) {
+            conv(h, j, 256, 1 + 10000 * j);
+            h.s[j].use = ++h.tick;
+            h.s[j].places = {Place{100, blob(16 << 20)}, Place{200, blob(16 << 20)}};
+            srv_archive_slot(h, j, 0, true);
+        }
+        size_t np = 0;
+        for (const Entry& e : h.store) np += e.places.size();
+        check("P5: a place never costs a conversation", h.store.size() == 3 && h.dropped == 0 && np == 3,
+              "store " + std::to_string(h.store.size()) + " places " + std::to_string(np) + " dropped " + std::to_string(h.places_dropped));
+        // room for one state per conversation: the one that another reply to the last prompt needs stays, not the ones after it
+        fresh(h, 3);
+        set_headroom(4.0);
+        setenv("QE_KV_ARCHIVE_GB", std::to_string((3 * 256.0 * RB + (52 << 20)) / 1073741824.0).c_str(), 1);
+        for (int j = 0; j < 3; j++) {
+            conv(h, j, 256, 1 + 10000 * j);
+            h.s[j].use = ++h.tick;
+            h.s[j].places = {Place{150, blob(16 << 20)}};
+            h.s[j].snap_toks.assign(h.s[j].toks.begin(), h.s[j].toks.begin() + 200);
+            h.s[j].snap.assign(16 << 20, 1);
+            srv_archive_slot(h, j, 0, true);
+            h.s[j] = Slot{};
+        }
+        int again = 0;
+        for (int j = 0; j < 3; j++) {
+            std::vector<int> t;
+            for (int i = 0; i < 200; i++) t.push_back(1 + 10000 * j + i);
+            again += srv_source(h, -1, false, t.data(), 200).c == 150;
+        }
+        check("P9: another reply to the last prompt never reads all again", again == 3 && h.dropped == 0, std::to_string(again) + " of 3");
+        // three conversations in turn, each next turn without the last reply's reasoning (the texts part after the prompt), in
+        // one slot with room for two stored ones and a little: none is ever lost, each is stored once
+        fresh(h, 1);
+        setenv("QE_KV_ARCHIVE_GB", std::to_string((3 * 330.0 * RB) / 1073741824.0).c_str(), 1);
+        int lost = 0, twice = 0;
+        for (int turn = 0; turn < 4; turn++)
+            for (int j = 0; j < 3; j++) {
+                const int n = 200 + 30 * turn;
+                std::vector<int> t;
+                for (int i = 0; i < n; i++) t.push_back(1 + 10000 * j + i);
+                srv_protect_begin(h, t.data(), n);
+                srv_archive_slot(h, 0, 0, true);
+                h.s[0] = Slot{};
+                const Source src = srv_source(h, 0, false, t.data(), n);
+                lost += turn > 0 && src.c < 100;
+                srv_apply(h, 0, src, t.data());
+                Slot& s = h.s[0];
+                s.cap = 1000;
+                s.pf = t;
+                s.pf_done = src.c;
+                srv_protect_end(h);
+                s.pf_done = -1;   // its prompt and reply
+                s.toks = t;
+                s.places = turn ? s.places : Places{Place{100, blob(4 << 20)}};
+                s.snap_toks = t;
+                s.snap.assign(4 << 20, 1);
+                for (int i = 0; i < 40; i++) s.toks.push_back(-1000 * (turn + 1) - i);
+                s.use = ++h.tick;
+                int k = 0;
+                for (const Entry& e : h.store) k += e.toks[0] == t[0];
+                twice += k > 1;
+            }
+        check("P10: conversations in turn: none lost, none stored twice", lost == 0 && twice == 0 && h.store.size() == 2,
+              "lost " + std::to_string(lost) + " twice " + std::to_string(twice) + " store " + std::to_string(h.store.size()));
+        // a start from an early place: its slot holds little of the text yet, but will read all of it. The copy goes, not the other
+        fresh(h, 2);
+        unsetenv("QE_KV_ARCHIVE_GB");
+        conv(h, 0, 270, 1);
+        h.s[0].places = {Place{100, blob(4 << 20)}};
+        srv_archive_slot(h, 0, 0, true);
+        h.s[0] = Slot{};
+        conv(h, 1, 270, 20000);
+        srv_archive_slot(h, 1, 0, true);
+        h.s[1] = Slot{};
+        setenv("QE_KV_ARCHIVE_GB", std::to_string(400.0 * RB / 1073741824.0).c_str(), 1);
+        std::vector<int> early = h.store[0].toks;
+        h.store[0].ring.clear();
+        early[260] = -7;
+        srv_protect_begin(h, early.data(), 270);
+        const Source es = srv_source(h, 0, false, early.data(), 270);
+        srv_apply(h, 0, es, early.data());
+        h.s[0].cap = 1000;
+        h.s[0].pf = early;
+        h.s[0].pf_done = es.c;
+        srv_protect_end(h);
+        check("P11: a start from an early place costs no other conversation", es.c == 100 && h.store.size() == 1 &&
+              h.store[0].toks[0] == 20000, "c " + std::to_string(es.c) + " store " + std::to_string(h.store.size()));
+        unsetenv("QE_KV_ARCHIVE_GB");
+        // other programs take the RAM: the guard gives back what is missing, places first
+        fresh(h, 3);
+        unsetenv("QE_KV_ARCHIVE_GB");
+        set_headroom(4.0);
+        for (int j = 0; j < 3; j++) {
+            conv(h, j, 1024, 1 + 10000 * j);
+            h.s[j].use = ++h.tick;
+            if (j == 0) h.s[j].places = {Place{100, blob(200 << 20)}, Place{200, blob(200 << 20)}};
+            srv_archive_slot(h, j, 0, true);
+            if (j != 2) h.s[j] = Slot{};
+        }
+        set_headroom(-0.1);   // one place is enough
+        qe_mem_guard(&h);
+        const bool p8 = h.store.size() == 3 && h.store[0].places.size() == 1;
+        set_headroom(-0.2);   // the copy of slot 2
+        qe_mem_guard(&h);
+        check("P8: RAM taken by others: places, then a copy, no conversation", p8 && h.store[0].places.size() == 1 && h.store.size() == 2 &&
+              h.store[0].toks[0] == 1 && h.store[1].toks[0] == 10001 && !h.s[2].archived,
+              "store " + std::to_string(h.store.size()) + " places dropped " + std::to_string(h.places_dropped));
+        set_headroom(4.0);
+        qe_mem_guard(&h);
+        check("P8: nothing goes while there is RAM", h.store.size() == 2);
+        // a copy dropped while its slot holds the text: the slot counts as not archived, so an eviction copies it again
+        fresh(h, 2);
+        setenv("QE_KV_ARCHIVE_GB", std::to_string(700.0 * RB / 1073741824.0).c_str(), 1);
+        conv(h, 0, 512, 1);
+        srv_archive_slot(h, 0, 0, true);
+        const bool first = h.s[0].archived;
+        conv(h, 1, 512, 20000);
+        srv_archive_slot(h, 1, 0, true);
+        check("P7: a slot whose copy was dropped is archived again", first && h.s[1].archived && !h.s[0].archived && h.store.size() == 1);
+        fresh(h, 1);
+        setenv("INK_PLACES", "0", 1);
+        conv(h, 0, 512);
+        srv_place_save(h, 0);
+        check("P6: INK_PLACES=0 keeps none", h.s[0].places.empty());
+        unsetenv("INK_PLACES");
+        unsetenv("QE_KV_ARCHIVE_GB");
+    }
     printf("%d failed\n", fails);
     return fails ? 1 : 0;
 }

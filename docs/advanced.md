@@ -1276,6 +1276,7 @@ best.
 | `INK_DRAFT_MIN_CTX` | `16384` | the drafter stays loaded only while the K/V pool keeps at least this many rows with it; below that it is dropped at start to keep the context |
 | `INK_TAU`, `INK_DCAL` | the drafter file's own | the drafter's confidence stop and its 20-value calibration table |
 | `INK_SNAP` | `1` | `0`: no prompt-end snapshot (a follow-up turn whose history differs inside the previous reply is prefilled in full) |
+| `INK_PLACES` | `5` | places to go back to per conversation besides the prompt-end snapshot: the ends of earlier prompts, and up to 3 places inside a long prompt, so that a changed message or another reply does not prefill the whole text again. Each takes about 180 MB of host RAM; when RAM runs short they go before any conversation does, the one that is missed the least first, and one per conversation stays. `0`: none |
 | `INK_SLOT_LAZY` | `1` | one card: the slots' fixed state (rings) is reserved and backed from the K/V pool on use when that buys context (the load fit charges one slot); `2`: always (also outside the server); `0`: every slot's state at load (as `INK_DYN_SLOTS=0`, but with the dynamic slot choice) |
 | `INK_DYN_WARM_S`, `INK_DYN_WARM_TOKENS` | `10`, `4096` | dynamic slots: an idle conversation counts as likely to come back for this long when it had two or more requests or holds this many tokens; a new conversation then backs a fresh slot instead of taking its slot |
 | `INK_SLOT_GROW` | `2048` | rows a conversation's interval grows by when it needs room |

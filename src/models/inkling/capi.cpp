@@ -89,6 +89,7 @@ static void evict(Handle& h, int j) {
     s.cap = 0;
     s.snap.clear();
     s.snap_toks.clear();
+    s.places.clear();
     s.prov_cut(0);
     s.archived = false;
     h.evictions++;
@@ -433,6 +434,7 @@ void srv_fault(Handle& h, int i, const char* what) {
     s.next = -1;
     s.snap.clear();
     s.snap_toks.clear();
+    s.places.clear();
     s.prov_cut(0);
     s.archived = false;
     s.paused = false;
@@ -534,7 +536,16 @@ int own_reuse(const Slot& s, const int* ids, int n, bool* live, const qsteer::St
     if (P >= 1 && P <= n - 1 && !s.snap.empty() && held >= P && std::equal(s.snap_toks.begin(), s.snap_toks.end(), ids) &&
         std::equal(s.toks.begin(), s.toks.begin() + P, ids))
         return P;
+    for (auto x = s.places.rbegin(); x != s.places.rend(); ++x)   // (the prompt-end snapshot is past all of them)
+        if (x->p <= n - 1 && held >= x->p && std::equal(s.toks.begin(), s.toks.begin() + x->p, ids)) return x->p;
     return 0;
+}
+// the state of slot s at `n` tokens, which own_reuse gave
+const std::vector<unsigned char>& own_state(const Slot& s, int n) {
+    if ((int)s.snap_toks.size() != n || s.snap.empty())
+        for (const Place& x : s.places)
+            if (x.p == n) return *x.blob;
+    return s.snap;
 }
 
 int pick_slot(Handle& h, const int* ids, int n, int* reuse, bool* live) {
@@ -585,6 +596,8 @@ bool prefill_some(Handle& h, int i, int budget) {
     // [ink-srv-gap] a remainder below 1,024 rows goes with this call (a 3-row last call of a 122,883-row prompt cost 100 ms)
     if (n - s.pf_done - k > 0 && n - s.pf_done - k < 1024) k = n - s.pf_done;
     if (s.pf_hint > s.pf_done) k = std::min(k, s.pf_hint - s.pf_done);   // stop once at the system part's end
+    const int stop = srv_places_most() > 0 ? places_next(s.pf_reused, s.pf_done, n) : 0;   // and at a place to go back to
+    if (stop > 0) k = std::min(k, stop - s.pf_done);
     const double t0 = prof_on() ? now_ms() : 0;
     srv_bind(h, i);
     const bool last = s.pf_done + k == n;
@@ -595,6 +608,7 @@ bool prefill_some(Handle& h, int i, int budget) {
     s.toks.insert(s.toks.end(), s.pf.begin() + s.pf_done, s.pf.begin() + s.pf_done + k);
     s.pf_done += k;
     if (s.pf_hint > 0 && s.pf_done == s.pf_hint) srv_hint_save(h, i);
+    if (stop > 0 && s.pf_done == stop) srv_place_save(h, i);
     if (prof_on()) t2 = now_ms();
     if (last) {
         int t;
@@ -610,6 +624,10 @@ bool prefill_some(Handle& h, int i, int budget) {
         if (prof_on()) t3 = now_ms();
         // the prompt-end snapshot: the next turn of the conversation starts here when its history is re-rendered
         // (the reply's reasoning is usually not sent back, so the held sequence diverges right after the prompt)
+        h.e->ring_finalize();
+        if (!s.snap.empty() && (int)s.snap_toks.size() < n && std::equal(s.snap_toks.begin(), s.snap_toks.end(), s.pf.begin()))
+            places_add(s.places, Place{(int)s.snap_toks.size(), std::make_shared<std::vector<unsigned char>>(std::move(s.snap))}, n,
+                       srv_places_most());   // the end of the prompt before this one
         if (n >= snap_min() && ink_env_int("INK_SNAP", 1)) {
             h.e->ring_save_async(s.snap);   // [ink-srv-gap] the window rows copy beside the first step (out of the TTFT)
             s.snap_toks = s.pf;
@@ -681,6 +699,8 @@ void park_save(Handle& h, int i, Park& pk, bool move_snap) {
     if (move_snap) {
         pk.snap_toks = std::move(s.snap_toks);
         pk.snap = std::move(s.snap);
+        pk.places = std::move(s.places);
+        s.places.clear();
         s.snap_toks.clear();
         s.snap.clear();
     }
@@ -708,6 +728,7 @@ void park_load(Handle& h, int i, Park& pk) {
     s.watch = pk.watch;
     s.snap_toks = std::move(pk.snap_toks);   // (pk is dropped after the load)
     s.snap = std::move(pk.snap);
+    s.places = std::move(pk.places);
     std::copy(pk.st, pk.st + 5, s.st);
     s.admit = pk.admit;
     s.gen = true;
@@ -729,8 +750,11 @@ void park_store(Handle& h, Park& pk) {
     pk.ring.clear();
     if ((int)pk.snap_toks.size() <= n && std::equal(pk.snap_toks.begin(), pk.snap_toks.end(), e.toks.begin())) {
         e.snap_toks = std::move(pk.snap_toks);
+        e.end = (int)e.snap_toks.size();
         e.snap = std::move(pk.snap);
     }
+    e.places = std::move(pk.places);
+    pk.places.clear();
     pk.snap.clear();
     pk.snap_toks.clear();
     srv_store_put(h, std::move(e));
@@ -749,6 +773,7 @@ void end_paused(Handle& h, Slot& s) {
     s.cap = 0;
     s.snap.clear();
     s.snap_toks.clear();
+    s.places.clear();
     s.prov_cut(0);
 }
 // [ink-resume] one decoding slot paused (its rows + state to host memory, region freed); false: not pausable now
@@ -1175,6 +1200,8 @@ int qe_start_begin(void* p, const int* ids, int n, int k, unsigned long long aff
     // archprot_review2 L2 / M1: again with the slot known (an ended paused reply is in the store now; the fallback only
     // for a slot source this start may evict)
     srv_protect_begin(*h, ids, n, i, true);
+    h->start_slot = i;
+    h->start_at = reuse;
     try {
         auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
         const auto t0 = std::chrono::steady_clock::now();
@@ -1191,11 +1218,13 @@ int qe_start_begin(void* p, const int* ids, int n, int k, unsigned long long aff
         // only the reused rows stay held (no truncate: the state is valid only at the held end or at the snapshot)
         if (s.held() > reuse) {
             s.toks.resize(reuse);
+            places_cut(s.places, reuse);
             s.archived = false;
         }
         if (reuse == 0) {
             s.snap.clear();
             s.snap_toks.clear();
+            s.places.clear();
         }
         s.prov_cut(reuse);
         // INK_TEST_ROOM_FAIL=K (tests): the room check of the K-th start (counted from 1) fails (the server's retry path)
@@ -1207,7 +1236,7 @@ int qe_start_begin(void* p, const int* ids, int n, int k, unsigned long long aff
             // so the old tokens are not restored)
             if (reuse > 0 && !live) {
                 srv_bind(*h, i);
-                h->e->ring_load(s.snap, reuse);
+                h->e->ring_load(own_state(s, reuse), reuse);
             }
             return -1;
         }
@@ -1675,6 +1704,7 @@ int qe_trim(void* p, int slot, int pos) try {
     if (rows != P || s.snap.empty() || s.held() < P || !std::equal(s.snap_toks.begin(), s.snap_toks.end(), s.toks.begin())) return 0;
     try {
         s.toks.resize(P);
+        places_cut(s.places, P);
         srv_bind(*h, slot);
         h->e->ring_load(s.snap, P);
     } catch (const std::exception& ex) {

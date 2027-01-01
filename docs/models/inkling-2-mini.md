@@ -130,6 +130,14 @@ After every finished reply Inkling-2-Mini copies the idle conversation to host R
 = off-switch). A 109K-token conversation then comes back in about 0.3 s instead of a 12.7 s prefill, and a new long
 prompt that needs its room does not wait for the copy.
 
+Each conversation also keeps up to 5 places to go back to (`INK_PLACES`): the ends of earlier prompts and, inside a long
+prompt, 1 to 3 places before its end. A changed message or another reply then prefills from the last place before the
+change, not the whole text. A place takes about 180 MB of host RAM. When RAM runs short, places go first (one per
+conversation stays, from which another reply to its last message starts), then the
+archived copies of conversations whose text a slot still holds (at least half of it), then the conversation used longest ago. While a conversation
+comes back from the archive, the archive may exceed `QE_KV_ARCHIVE_GB` by that conversation's size, and use up to half of
+`QE_KV_ARCHIVE_MARGIN_GB`.
+
 ## Long contexts: indexed attention (HIA)
 
 HIA (Hierarchical Indexed Attention, [paper and llama.cpp version](https://github.com/firelzrd/hiattn)) is on by default for
@@ -185,7 +193,7 @@ this model). The engine's other switches are in
 | `INK_DYN_SLOTS` | `1` | one card: dynamic slots (a slot's state is taken from the K/V pool only while it is used); `0` = 2.0's fixed slots, 2 on one card by default (`FLASH_DYN_SLOTS=0` also turns it off) |
 | `INK_DRAFTER` | `1` | `0`: no drafter (plain decoding, about 1 GB more K/V room) |
 | `INK_DRAFTER_FILE` | `mtp_qe.safetensors` when present, else `mtp.safetensors` | drafter weights: a file name in the model directory or a path |
-| `QE_KV_ARCHIVE_GB` / `QE_KV_ARCHIVE_MARGIN_GB` | `128` / `8` | host RAM for idle conversations / what it leaves free below `MemAvailable` |
+| `QE_KV_ARCHIVE_GB` / `QE_KV_ARCHIVE_MARGIN_GB` | `128` / `8` | host RAM for idle conversations / what it leaves free below `MemAvailable` (both may be exceeded for a moment, see above) |
 | `INK_BG_REARM` | `1` | after every finished reply the idle conversation is copied to host RAM in the background; `0` = off-switch |
 | `INK_ADMIT_REPLY_ROWS` | `2048` | rows a new prompt leaves free for the running replies to grow |
 | `INK_ARCHIVE_SYNC_ROWS` | all | an evicted conversation goes to host RAM whatever its size; a number bounds the copy |

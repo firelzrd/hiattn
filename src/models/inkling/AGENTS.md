@@ -25,6 +25,7 @@ Engine::Impl` (its member functions and fields); pieces are not standalone heade
 | `step_ops.inc`, `step_layer.inc`, `step_verify.inc`, `step.inc`, `step_rows.inc` | GEMM / launch helpers; one layer application (`layer_`); lookup, forward, graphs, verify; plain step; batched row / speculative steps (with indexed attention, the row budget's table of step times, `INK_POLTAB`) |
 | `step_api.cuh`, `capi_hooks.cuh` | `Engine` entry points; `Engine` methods of the server (pool, lazy slots, rings, spec stats; own `namespace ink` blocks) |
 | `capi.cpp`, `capi.h`, `capi_cache.cpp` | C API of `libqinkling.so` (server/qe_capi.h); handle, slot pool; prompt cache across slots / host-RAM archive |
+| `places.h` | places to go back to inside a conversation: where they are saved, which one goes first (host only, `tests/inkling_cache_cpu.cpp`) |
 | `main.cpp` | `ink_run` CLI (spec / dump / bench modes) |
 | `SWITCHES.md` | generated list of every env switch |
 

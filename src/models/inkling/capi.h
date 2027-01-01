@@ -4,8 +4,9 @@
 //
 //   NO TRUNCATE. Every layer application has recurrent conv states, so a sequence cannot be cut back. A start reuses
 //   only a saved point: the slot's whole held sequence (the new prompt extends it), a prompt-end snapshot (ring_save
-//   right after a prompt's prefill), a system-part snapshot (the hint) or an archived conversation (rows_save +
-//   ring_save in host RAM). At least one prompt token is always prefilled after a restore.
+//   right after a prompt's prefill), a place (places.h: ends of earlier prompts, points inside a long one), a system-part
+//   snapshot (the hint) or an archived conversation (rows_save + ring_save in host RAM). At least one prompt token is
+//   always prefilled after a restore.
 //
 // Slots (INK_SLOTS 1..16; default 8 on 2+ cards, 2 on one card (qe_ink_default_slots), halved while the pool is below
 // Opts::pool_auto): each owns an interval [base, base + cap) of the
@@ -25,6 +26,7 @@
 #include "engine.h"
 #include "../../common/kv_order.h"
 #include "../../common/steer.h"
+#include "places.h"
 
 namespace ink {
 
@@ -80,6 +82,7 @@ struct Park {
     std::vector<unsigned char> ring;
     std::vector<int> snap_toks;
     std::vector<unsigned char> snap;
+    Places places;
     long long st[5] = {};
     unsigned long long admit = 0;   // [ink-resume] the reply's admission tick (the pause order), kept across a park
     qsteer::SteerSel sel;           // [ink-steer] the steering its rows / state were computed with
@@ -103,6 +106,7 @@ struct Slot {
     // prompt-end snapshot: the slot's state (Engine::ring_save) right after its last prompt's prefill, at snap_toks.size()
     std::vector<int> snap_toks;
     std::vector<unsigned char> snap;
+    Places places;           // earlier places to go back to (ends of prompts, inside long ones), all within toks
     // a prompt in flight: pf_done = prompt rows held, -1 none
     std::vector<int> pf;
     int pf_done = -1, pf_reused = 0, pf_first = -1, pf_hint = 0;
@@ -132,9 +136,11 @@ struct Slot {
 struct Entry {
     std::vector<int> toks;              // rows [0, len)
     std::vector<RowPart> rows;          // covering [0, len) in order
-    std::vector<unsigned char> ring;    // the state at len (ring_save)
+    std::vector<unsigned char> ring;    // the state at len (ring_save); empty: dropped (store_fit)
     std::vector<int> snap_toks;         // its prompt-end snapshot (archived conversations)
     std::vector<unsigned char> snap;
+    Places places;                      // shared with the slot it was archived from
+    int end = 0;                        // its last prompt's end, 0: unknown
     bool hint = false;
     long use = 0;
     qsteer::SteerSel sel;               // [ink-steer] the steering its rows / states were computed with
@@ -169,6 +175,8 @@ struct Handle {
     long hint_saves = 0, archived = 0, restored = 0, slot_copies = 0, dropped = 0;
     int arch_slot = -1;          // idle archiving in progress (rows in parts)
     Entry arch;
+    int start_slot = -1, start_at = 0;   // a start keeps this place of its slot while it makes room
+    long places_saved = 0, places_dropped = 0;
     size_t ring_est = 0;         // [ink-archfix] review2 L2: the largest state blob of an archive so far (the size estimate)
     // [ink-archprot] while a start makes room (its own slot's archive, evictions), the store entry it will restore from is
     // never dropped for those archives (protect_on: that entry's tokens / hint flag)
@@ -275,6 +283,8 @@ bool srv_store_put(Handle& h, Entry&& e);   // false: no room (nothing dropped f
 // [dyn-slots-r4] may idle slot j's conversation leave VRAM for a new one below the max and survive whole? (archived as it is,
 // or its write is cheap and the store keeps room for it and one more copy of its size without dropping anything)
 bool srv_reuse_fits(Handle& h, int j);
+int srv_places_most();                                      // INK_PLACES
+void srv_place_save(Handle& h, int i);                      // the state of slot i at its held end (the engine is bound to it)
 bool srv_archive_on();   // QE_KV_ARCHIVE_GB > 0
 
 // [ink-srv-review-fix] M3: no C++ exception may leave an extern "C" entry point (through ctypes that is std::terminate):
