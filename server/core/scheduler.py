@@ -46,7 +46,9 @@ class QaSplit:
             adm.estimate(time.time())
         lefts = [len(j.ids) - max(0, e.prefill_pos(j.slot)) for j in inflight]
         lefts += [j.est if j.est is not None else len(j.ids) for j in queue]
-        A = sum(1 for j in active if not j.finished)
+        A = adm.running(active)
+        if active and not A:
+            return 0.0
         W = len(inflight) + len(queue)
         s = 0.0
         if lefts and min(lefts) > adm.short and A > 0:
@@ -339,6 +341,13 @@ class Admission:
         p = self.e.prefill_pos(self.long_job.slot)
         if p < 0 or p >= len(self.long_job.ids):  # (it ended in this batch: not kept referenced until the next one)
             self.long_job, self.credit = None, 0.0
+
+    def running(self, active):
+        """The replies a decode step moves on: not the finished ones, nor those paused until the pool has room (a prompt
+        gives no decode time to them: their steps return at once and the time would pass with nothing computed)."""
+        n = sum(1 for j in active if not j.finished)
+        ps = self.e.pause_state() if n and hasattr(self.e, "pause_state") else None
+        return max(0, n - ps[1]) if ps else n
 
     def admit_next(self, now, prefills, decoding=0):
         """Index of the queued request to start now, or None. The best candidate that fits the pool

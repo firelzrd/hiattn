@@ -1425,7 +1425,7 @@ class Generator:
                 # prompt chunks interleaved with decode steps of the running sequences: small
                 # chunks while others decode (they keep generating), whole ones otherwise
                 cur = prefills[-1]
-                busy = any(not j.finished for j in active)
+                busy = adm.running(active) > 0
                 # always chunked (the engine prefills in 2048-token chunks anyway): between the
                 # chunks the queue is checked, so a short request can cut in even when nothing
                 # decodes; the decoders' share of the time only applies while they run
@@ -1474,7 +1474,7 @@ class Generator:
                         else:
                             decode_until = time.time() + (tc * share / (1 - share) if 0 < share < 1 else 0)
                         if turns and share > 0:  # (busy, chunked)
-                            dec_left = max(1, int(getattr(self.args, "slice_passes", 16))) * sum(1 for j in active if not j.finished)
+                            dec_left = max(1, int(getattr(self.args, "slice_passes", 16))) * adm.running(active)
                     if finished:
                         self.retry_gen += 1  # a prefill ended (in-flight limit, donor done)
                     for cur in finished:
