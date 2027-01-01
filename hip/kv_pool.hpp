@@ -16,10 +16,10 @@
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <span>
 #include <vector>
 
 #include "hip/hia.hpp"
+#include "hip/kv_rules.hpp"
 #include "hip/layers.hpp"
 
 namespace gufo::models::muse_glimmer::rocm {
@@ -45,20 +45,6 @@ struct KvRoom {
 /// The room there is now; `later` is left to the caller.
 [[nodiscard]] KvRoom MeasureKvRoom();
 
-/// One layer's block of a text.
-struct KvItem {
-  std::uint32_t text;   ///< which session
-  std::uint32_t block;  ///< its place in the text
-  std::uint32_t seen;   ///< times decoding opened it; prompts count once
-  std::uint32_t last;   ///< when it was opened or written last
-  bool may_go;
-};
-/// Up to `count` items of one layer to prune, first to go first: by how often
-/// they were opened, in powers of two, then by when that was last, then by
-/// their place. The first block of a text stays, and `keep` more.
-[[nodiscard]] std::vector<KvItem> ChooseKvItems(std::span<const KvItem> items,
-                                                std::uint32_t keep,
-                                                std::size_t count);
 /// Blocks that ChooseKvItems is to keep of a text: 1.25 times what decoding
 /// opens.
 [[nodiscard]] std::uint32_t KvKeep();
@@ -119,6 +105,7 @@ private:
   std::uint32_t* tables_{nullptr};
   std::vector<std::uint32_t> map_;             ///< the host's copy
   std::uint32_t fixed_{0};                     ///< rows before it do not change
+  std::uint32_t pass_{0}, previous_{0};        ///< its last two passes
   std::vector<std::uint32_t> held_, partial_;  ///< positions inside chunks
 };
 
@@ -186,7 +173,8 @@ private:
   bool Map(std::size_t part, std::size_t bytes);
   void Free();
   void Summarize();
-  bool Prune(std::size_t index, std::size_t count);
+  /// Blocks of the `index`th layer, for a pass of `needs`.
+  bool Prune(std::size_t index, std::size_t count, const KvBlocks& needs);
 
   std::recursive_mutex mutex_;
   std::uint32_t kv_heads_;

@@ -8,7 +8,6 @@
 #include <gufo/ext/host_budget.hpp>
 #include <stdexcept>
 #include <string>
-#include <tuple>
 #include <utility>
 
 namespace gufo::models::muse_glimmer::rocm {
@@ -96,33 +95,6 @@ KvRoom MeasureKvRoom() {
 
 std::uint32_t KvKeep() {
   return (Hia().open * 5 / 4 + kKvBlockChunks - 1) / kKvBlockChunks;
-}
-
-std::vector<KvItem> ChooseKvItems(std::span<const KvItem> items,
-                                  std::uint32_t keep, std::size_t count) {
-  std::vector<std::uint32_t> left;
-  std::vector<KvItem> order;
-  for (const KvItem& item : items) {
-    left.resize(std::max<std::size_t>(left.size(), item.text + 1));
-    // The first block is not one of those that `keep` counts.
-    left[item.text] += item.block != 0 ? 1 : 0;
-    if (item.may_go && item.block != 0)
-      order.push_back(item);
-  }
-  std::ranges::sort(order, {}, [](const KvItem& item) {
-    return std::tuple(std::bit_width(item.seen), item.last, item.block,
-                      item.text);
-  });
-  std::vector<KvItem> out;
-  for (const KvItem& item : order) {
-    if (out.size() == count)
-      break;
-    if (left[item.text] <= keep)
-      continue;
-    --left[item.text];
-    out.push_back(item);
-  }
-  return out;
 }
 
 std::size_t KvPool::Least(std::uint32_t kv_heads, std::size_t layers,
@@ -303,7 +275,8 @@ void KvPool::Summarize() {
   Check(hipStreamSynchronize(stream_));
 }
 
-bool KvPool::Prune(std::size_t index, std::size_t count) {
+bool KvPool::Prune(std::size_t index, std::size_t count,
+                   const KvBlocks& needs) {
   Synchronize();
   Summarize();
   std::vector<KvItem> items;
@@ -313,6 +286,8 @@ bool KvPool::Prune(std::size_t index, std::size_t count) {
     const std::size_t stride = text.stride_;
     seen.resize(stride);
     last.resize(stride);
+    const std::uint32_t idle =
+        &text == &needs ? 0 : KvIdle(now_, text.hia_.now, needs.previous_);
     const HiaLayer& sums = text.Sums(index);
     Check(hipMemcpy(seen.data(), sums.seen, stride * sizeof(std::uint32_t),
                     hipMemcpyDeviceToHost));
@@ -330,7 +305,8 @@ bool KvPool::Prune(std::size_t index, std::size_t count) {
                        .block = b,
                        .seen = seen[b],
                        .last = last[b],
-                       .may_go = b < end && !held});
+                       .may_go = b < end && !held,
+                       .idle = idle});
     }
   }
   auto chosen = ChooseKvItems(items, KvKeep(), count);
@@ -450,7 +426,7 @@ void KvBlocks::Rewind(std::uint32_t first) {
 
 void KvBlocks::Take(std::size_t index, std::uint32_t block) {
   while (pool_->free_.empty()) {
-    if (!pool_->Grow() && !pool_->Prune(index, 1))
+    if (!pool_->Grow() && !pool_->Prune(index, 1, *this))
       throw std::runtime_error(
           "muse_glimmer: the KV budget is too small for the sessions in use");
   }
@@ -467,6 +443,7 @@ void KvBlocks::Take(std::size_t index, std::uint32_t block) {
 void KvBlocks::Write(std::uint32_t first, std::uint32_t end) {
   const auto lock = pool_->Lock();
   hia_.now = ++pool_->now_;
+  previous_ = std::exchange(pass_, hia_.now);
   const bool back = first < fixed_;
   bool room = !back;
   for (std::size_t i = 0; room && i < layers_.size(); ++i) {
@@ -514,7 +491,7 @@ void KvBlocks::Load(std::uint32_t first, std::uint32_t end,
                     const IsSummary& pruned) {
   const auto lock = pool_->Lock();
   pool_->Synchronize();
-  ++pool_->now_;
+  hia_.now = ++pool_->now_;
   for (std::size_t i = 0; i < layers_.size(); ++i) {
     for (std::uint32_t b = first / kKvBlockRows; b * kKvBlockRows < end; ++b) {
       bool rows = false;

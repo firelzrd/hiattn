@@ -67,8 +67,8 @@ to its summaries, 512 tokens of one layer at a time:
   place in the text goes first.
 - The first block of a text stays, and 1.25 times the chunks that decoding opens
   (61,440 tokens with the defaults), per session and layer. Only when all
-  sessions are down to that and more is needed, they lose more; the server says
-  so once.
+  sessions are down to that and more is needed, they lose more, first the one
+  that was left longest ago, and those in use last; the server says so once.
 - A pruned chunk is never opened again. Its mean stands for its 64 keys. A
   session with pruned chunks uses HIA at any length, whatever the settings.
 - There is no step before pruning that lowers the precision: these rows have 4
@@ -90,10 +90,10 @@ pruned.
 Going on, another reply and a changed message read as much again as without a
 budget: at most 230 tokens, and about 1,000 when the end of a long first message
 was changed (two sessions of 24k and 22k tokens). That was so with 0.1 GiB too,
-which holds only 26k of these 45k tokens. But the blocks of the first session had
-been opened by then, so the second one lost nearly all of its text: it found one
-of its four codes, the first one all four. Give the budget room for what is in
-use; the server warns when it is too small.
+which holds only 26k of these 45k tokens and less than both sessions should
+keep: 15 of 16 requests were answered right, as the session in use took from the
+one that waited. Give the budget room for what is in use; the server warns when
+it is too small.
 
 ## Results
 

@@ -83,6 +83,46 @@ void TestOrder() {
   CHECK(rocm::KvKeep() == 5);
 }
 
+/// Every state of two sessions with two blocks that may go or not, opened 0, 1
+/// or 4 times, and sessions in use or left.
+void TestRules() {
+  CHECK(rocm::KvIdle(20, 18, 18) == 0 && rocm::KvIdle(20, 17, 18) == 3);
+  constexpr std::array<std::uint32_t, 3> kSeen{0, 1, 4}, kIdle{0, 20, 30};
+  for (std::uint32_t state = 0; state < 81U * 16 * 9; ++state) {
+    std::uint32_t rest = state;
+    const auto digit = [&](std::uint32_t of) {
+      const std::uint32_t out = rest % of;
+      rest /= of;
+      return out;
+    };
+    std::vector<rocm::KvItem> items;
+    for (std::uint32_t i = 0; i < 4; ++i)
+      items.push_back({i / 2, 1 + i % 2, kSeen[digit(3)], i, digit(2) != 0});
+    for (std::uint32_t text = 0; text < 2; ++text) {
+      const std::uint32_t idle = kIdle[digit(3)];
+      items[2 * text].idle = items[2 * text + 1].idle = idle;
+    }
+    std::size_t may = 0;
+    for (const rocm::KvItem& item : items)
+      may += item.may_go ? 1 : 0;
+    const auto all = rocm::ChooseKvItems(items, 0, 9);
+    CHECK(all.size() == may);
+    for (std::size_t i = 1; i < all.size(); ++i) {
+      const auto &a = all[i - 1], &b = all[i];
+      CHECK(a.may_go && b.may_go && a.idle >= b.idle);
+      CHECK(a.idle != b.idle || a.seen <= b.seen);
+    }
+    // What a session needs stays as long as another has more; who was left
+    // does not matter then.
+    const auto some = rocm::ChooseKvItems(items, 1, 9);
+    std::array<std::size_t, 2> gone{};
+    for (const rocm::KvItem& item : some)
+      CHECK(++gone[item.text] <= 1);
+    for (std::size_t i = 1; i < some.size(); ++i)
+      CHECK(some[i - 1].seen <= some[i].seen);
+  }
+}
+
 /// Attention over the keys of `rows` that are read and the means of the rest.
 /// `reads(kv, chunk, tile)` tells whether a tile of a chunk is read.
 template<class Reads>
@@ -663,6 +703,7 @@ int main() {
   CHECK(setenv("MUSE_GLIMMER_KV_BUDGET", "0", 1) == 0);
   CHECK(rocm::KvBudget() == 0);
   TestOrder();
+  TestRules();
   const test::TinyModel files;
   std::string error;
   const auto weights = ModelWeights::Open(files.path, &error);
