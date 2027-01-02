@@ -9,11 +9,18 @@ expert memory of 40 layers, and every pass has its own KV cache and state. It ru
 
 ## Get the model
 
-There is no ready checkpoint to download: convert the original 16-bit one. Needs Python with the packages of
-`requirements-dev.txt`, no GPU, and about 47 GB of disk for the result.
+Download the converted checkpoint (50 GB), the `kf` one of the table below:
 
 ```bash
 cmake --build build --target qflash_agnes
+hf download firelzrd/Agnes-3.1-Flash-QEngine --local-dir models/Agnes-3.1-Flash-QEngine
+server/run.sh 8080 --model models/Agnes-3.1-Flash-QEngine
+```
+
+Or convert the original 16-bit one yourself. Needs Python with the packages of `requirements-dev.txt`, no GPU, and about
+50 GB of disk for the result.
+
+```bash
 SRC=models/Agnes-3.1-Flash OUT=models/Agnes-3.1-Flash-KF4-QEngine
 mkdir -p $OUT
 python3 tools/experts_rtn.py --src $SRC --out models/agnes-experts-kf
