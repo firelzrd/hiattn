@@ -145,7 +145,7 @@ moves or is dropped on its own. The kernels read the parts where they are; the u
   need parts which are pruned wait for a slot. Without one, blocks with 4 or 8 bits are put together again.
 - Sliding windows, the drafter, conversations too short for HIA and short beginnings that several conversations share are never split.
 - Simulated without a GPU (`tests/test_short_cpu.py`, memory for 7 conversations of 130k): 16 of them, two rounds, no conversation was read again.
-- Measured with Q8 in the branch `hia-vllm-plus`, 1488 blocks in VRAM and 1.5 GiB of RAM per GPU, 12 conversations of 61k that go on for five turns, the last one four at once: at most 513 tokens were read again,
+- Measured with Q8 in the vLLM engine of EZInfer, 1488 blocks in VRAM and 1.5 GiB of RAM per GPU, 12 conversations of 61k that go on for five turns, the last one four at once: at most 513 tokens were read again,
   a reply took 1.1 to 1.7 s, 3.6 to 4.5 s with four at once, and all 240 codes were right in each of the four modes. With `HIA_RAM_SHORT=0` each was read again, and a reply took 25 s.
 - With the default memory and nothing to shrink, replies were the same to the letter as with `HIA_RAM_SHORT=0`, at the same speed.
 - There is a limit: what a choice may open stays, so a conversation of 61k cannot be pruned, only go down to 4 bits, and its windows, about 50 blocks, never
@@ -178,7 +178,7 @@ Measured with Q8, `UTIL=0.92`, conversations of 61k loaded from files, each way 
 | message before changed | 420, 1.2 to 1.6 s | 420, 1.1 to 1.9 s |
 | last words of the long first message changed | 407, 1.3 to 1.8 s | 6 of 12 as a whole (25 s), the others 1.0 s and more |
 
-In the branch `hia-vllm-plus`, with the default memory, four conversations of 247,000 tokens: each of these ways to go back read at most 224 tokens again and took 1.3 to 2.2 s, instead of 112 to 117 s
+In the vLLM engine of EZInfer, with the default memory, four conversations of 247,000 tokens: each of these ways to go back read at most 224 tokens again and took 1.3 to 2.2 s, instead of 112 to 117 s
 for the whole text. The same after a restart, with a conversation loaded from its files for a prompt whose last words had been changed.
 
 ## KV cache in files, by name

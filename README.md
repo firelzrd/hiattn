@@ -31,7 +31,7 @@ At 1,039k tokens a generation step takes 27.1 ms instead of 67.8, and the prompt
 With it a part of the KV cache is in RAM, 9 GiB per GPU (`HIA_RAM`). When that is full, too, long conversations go down to 4 bits and then to summaries
 instead of being lost as a whole, and whoever goes back in a conversation does not wait for the whole text again. A request can have its KV cache written to
 files and read back by name. `WEIGHTS=q8` and `WEIGHTS=q6` run the weights of a GGUF file. The edition for everyday use, with trees of drafts and faster copies
-between RAM and VRAM, is the branch [`hia-vllm-plus`](https://github.com/firelzrd/hiattn/tree/hia-vllm-plus).
+between RAM and VRAM, is the [vLLM engine](https://github.com/firelzrd/EZInfer/tree/engine/vllm) of EZInfer.
 
 ## Pick your tier
 
