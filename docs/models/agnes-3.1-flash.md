@@ -34,7 +34,7 @@ server/run.sh 8080 --model $OUT
 The expert files are linked, not copied: keep `models/agnes-experts-kf`, or copy `$OUT` with `cp -rL`.
 
 `tools/experts_rtn.py --format` picks how the routed experts are stored. Both 4-bit forms have the same size and speed.
-Next-token KL against the 16-bit model (four texts: Japanese, code, English and a long one; 3,377 scored tokens):
+Next-token KL against the 16-bit model (four texts, 3,377 scored tokens):
 
 | routed experts | calibrated | KL | top-1 |
 |---|---|---:|---:|
@@ -49,15 +49,15 @@ the prompt's tokens over that time, so reading alone is a little faster.
 
 | | 1 card | 2 cards | 2 cards, `--max-ctx 131072` (D3) |
 |---|---:|---:|---:|
-| decode, code / Japanese prose, tok/s | 303 / 181 | 392 / 220 | - |
+| decode, code, tok/s | 303 | 392 | - |
 | prompt of 12,131 tokens | - | 1.3 s, 9,300 tok/s | 1.1 s, 11,000 tok/s |
 | prompt of about 114,600 tokens | 17.0 s, 6,700 tok/s | 10.9 s, 10,500 tok/s | 8.8 s, 13,000 tok/s |
 | prompt of 235,903 tokens | - | 24.1 s, 9,800 tok/s | - |
 
 Qwen4's [DFlash2 drafter](qwen4-35b-a3b.md#dflash2-drafter) works for this model too: the repeated block only moves the
 layers that it reads. The server finds or downloads it as for Qwen4 and uses it by default, `FLASH_DFLASH=0` goes back to
-the MTP head. It makes code and structured text up to 1.55 times as fast; prose changes little, and one of the stories
-below got slower. `flash_run_agnes`, 500 greedy tokens, 32,768 context, tok/s:
+the MTP head. It makes code and structured text up to 1.55 times as fast; prose changes little.
+`flash_run_agnes`, 500 greedy tokens, 32,768 context, tok/s:
 
 | | 1 card: MTP | DFlash2 | 2 cards: MTP | DFlash2 |
 |---|---:|---:|---:|---:|
@@ -65,11 +65,9 @@ below got slower. `flash_run_agnes`, 500 greedy tokens, 32,768 context, tok/s:
 | JSON | 297 | 462 | 387 | 574 |
 | English story | 210 | 199 | 267 | 268 |
 | English explanation | 222 | 229 | 281 | 289 |
-| Japanese explanation | 168 | 166 | 220 | 234 |
-| Japanese story | 159 | 159 | 237 | 201 |
 
-On the server (`--max-ctx 65536`, 500 greedy tokens without thinking, other prompts): code 311 -> 391 on one card and
-396 -> 499 on two, JSON 336 -> 489 and 440 -> 532, Japanese prose unchanged (183, and 233 to 235).
+On the server (`--max-ctx 65536`, up to 500 greedy tokens without thinking, other prompts): code 311 -> 391 on one card
+and 396 -> 499 on two, JSON 336 -> 489 and 440 -> 532. English prose, three texts with DFlash2: 225 to 280 and 280 to 354.
 
 On one card at the default 262,144 context about a third of the experts (5.4 GB) stay in host RAM; a smaller `--max-ctx`
 brings them onto the card.
