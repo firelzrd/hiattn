@@ -337,6 +337,7 @@ struct Conv {
     uint64_t dk_sig = 0;
     double dk_ms = -1e18;
     bool dk_no = false;
+    int heir = 0;                             // id of the branch that rewrote its end (kve::branched), 0 once it is used again
     int turns = 0;                            // [dyn-slots-r1] starts of it (requests; a fork starts at 0): a warm idle one (kv_slots.h)
 };
 
@@ -829,7 +830,9 @@ struct FE {
         // [q4-archive-nan] where the start resumed: the state and archived / pinned KV segments it read, the source
         // conversation (-1: none) and kind (slow-start names); a prefill fault drops them (FE::drop_source)
         std::shared_ptr<State> src_st;
-        std::vector<std::shared_ptr<Seg>> src_segs;
+        // (the segments only as long as a conversation or a pin holds them: the rows are on the cards once the start returns, and
+        // holding them here made an eviction of the copy free nothing while the prompt ran: the next victim was an only copy)
+        std::vector<std::weak_ptr<Seg>> src_segs;
         int src_conv = -1;
         const char* src_kind = "new";
         bool pack_tried = false;  // [q4-d3-nan-rev M1] pack_for_big ran for this prompt

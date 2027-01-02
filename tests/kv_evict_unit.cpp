@@ -256,6 +256,27 @@ static void fixed_cases() {
     EXPECT(goes_first(Rank{1}, Rank{2}));
     EXPECT(!goes_first(Rank{2}, Rank{1}));
     EXPECT(!goes_first(Rank{3}, Rank{3}));
+    // a rewritten conversation whose branch is held goes before any other, after the spare copies
+    EXPECT(goes_first(Rank{9, 0, true}, Rank{1}));
+    EXPECT(!goes_first(Rank{1}, Rank{9, 0, true}));
+    EXPECT(goes_first(Rank{1, 0, true}, Rank{2, 0, true}));
+    EXPECT(goes_first(Rank{9, 1}, Rank{1, 0, true}));
+    // rows that are in VRAM too go before the only copy of a conversation, after the old end of a rewritten one
+    EXPECT(goes_first(Rank{9, 0, false, true}, Rank{1}));
+    EXPECT(!goes_first(Rank{1}, Rank{9, 0, false, true}));
+    EXPECT(goes_first(Rank{9, 0, true}, Rank{1, 0, false, true}));
+    struct H { int id, heir; };
+    std::list<H> cs{{1, 3}, {2, 0}, {3, 0}, {4, 7}};
+    auto at = [&](int i) { return *std::next(cs.begin(), i); };
+    EXPECT(kve::branched(cs, at(0)) && !kve::branched(cs, at(1)));
+    EXPECT(!kve::branched(cs, at(3)));  // its branch is gone: it is the only copy again
+    // the slot is taken over only when a second region would push another conversation out
+    EXPECT(kve::branch_in_place(true, true, true, true, 900, 200, 1000));
+    EXPECT(!kve::branch_in_place(true, true, true, true, 800, 200, 1000));
+    EXPECT(kve::branch_in_place(true, true, true, false, 100, 100, 1000));
+    EXPECT(!kve::branch_in_place(false, true, true, true, 900, 200, 1000));  // shares only the system prompt
+    EXPECT(!kve::branch_in_place(true, false, true, true, 900, 200, 1000));  // the source is generating
+    EXPECT(!kve::branch_in_place(true, true, false, true, 900, 200, 1000));  // no archive: the old end would be lost
 }
 
 // ---- room in the archive (kve::make_room, freeable, copy_victim), the rules FE::make_room runs on: a small model

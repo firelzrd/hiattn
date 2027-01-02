@@ -479,8 +479,19 @@ static void test_env_config() {
     unsetenv("QE_MEMP_RECOVER_S");
 }
 
+// memory the archive has pinned already may be filled while growth is held; from SHRINK on it may not
+static void test_hold_limit() {
+    const size_t G = 1000000000;
+    EXPECT(hold_limit(HOLD, 9 * G, 9 * G, 13 * G, 0) == 22 * G);
+    EXPECT(hold_limit(HOLD, 9 * G, 20 * G, 2 * G, 0) == 22 * G);  // filling it does not move the limit
+    EXPECT(hold_limit(RELEASE, 9 * G, 9 * G, 0, 0) == 9 * G);  // the free slabs went back: no growth
+    EXPECT(hold_limit(SHRINK, 9 * G, 7 * G, 5 * G, 15 * G) == 9 * G);
+    EXPECT(hold_limit(RELEASE, 6 * G, 5 * G, 0, 15 * G) == 20 * G);  // 31 GB available at a margin of 8
+}
+
 int main() {
     test_parse();
+    test_hold_limit();
     test_classify();
     test_escalation();
     test_wait();

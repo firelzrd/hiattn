@@ -370,7 +370,7 @@
     }
     int prio_of(int s) const { return sl[s].conv ? sl[s].conv->prio : 0; }
     // ---- the one eviction order (kv_evict.h): least recently used, every conversation alike (user decision 2026-11-12)
-    static kve::Rank rank_of(const Conv& c) { return kve::Rank{c.used}; }
+    kve::Rank rank_of(const Conv& c) const { return kve::Rank{c.used, 0, kve::branched(convs, c)}; }
     // the idle slot that leaves VRAM next (a generating one never does; not s, not `protect`); -1: none
     int idle_victim(int s, const std::vector<int>& protect, bool any_region = false) const {
         int v = -1;
@@ -766,8 +766,10 @@
     // pinned bytes + MemAvailable - margin on top of what it holds); logged while it caps the budget
     qe_hostmem::CapLog cap_log;
     size_t eff_budget() {
-        size_t used = aused(), cap = std::min(budget, used + hpool.pinned_free() + qe_hostmem::headroom());
-        if (qe_memp::holding() && press_cap != SIZE_MAX) cap = std::min(cap, press_cap);  // (pressure: no growth)
+        const size_t used = aused(), pf = hpool.pinned_free(), room = qe_hostmem::headroom(), m = qe_hostmem::margin();
+        size_t cap = std::min(budget, used + pf + room);
+        if (qe_memp::holding() && press_cap != SIZE_MAX)  // (pressure: no growth of the host memory it holds while the host is short)
+            cap = std::min(cap, qe_memp::hold_limit(qe_memp::g_stage().load(), press_cap, used, pf, room > m ? room - m : 0));
         if (cap < budget) {
             if (cap_log.due(cap / 1e9))
                 fprintf(stderr, "[qflash] archive: host memory low, budget capped at %.1f of %.1f GB (%.1f GB used, "
@@ -791,7 +793,8 @@
     // pool too; its states stay), then its states but its last turn end (kve::drop_spare_states): 16 resident
     // copies took up to the whole archive the host left next to the 4M pool, and older archived conversations went
     kve::Rank copy_rank(const Conv& c) const {
-        kve::Rank r{c.used};
+        kve::Rank r = rank_of(c);
+        if (c.slot >= 0 && !W[0]->kv_stream()) r.twice = !c.segs.empty();
         if (c.slot >= 0 && W[0]->kv_stream()) r.spare = !c.segs.empty() ? 2 : kve::spare_states(c) ? 1 : 0;
         return r;
     }
@@ -803,8 +806,9 @@
     size_t copy_bytes(const Conv& v) const {
         size_t n = 0;
         for (auto& g : v.segs) n += blob_bytes(*g);
-        const int sp = copy_rank(v).spare;
-        if (sp == 2) return n;
+        const kve::Rank k0 = copy_rank(v);
+        const int sp = k0.spare;
+        if (sp == 2 || k0.twice) return n;
         if (v.end) n += blob_bytes(*v.end);
         const void* k = sp == 1 ? kve::last_turn_end(v) : nullptr;
         for (auto& x : v.ck)
@@ -818,8 +822,9 @@
         const int id = v->id, prio = v->prio;
         const size_t toks = v->slot >= 0 ? sl[v->slot].hist.size() : v->toks.size();
         const double idle = v->t_used > 0 ? now_ms() / 1e3 - v->t_used : -1;
-        const int sp = copy_rank(*v).spare;
-        const bool res = v->slot >= 0, rows = sp == 2;
+        const kve::Rank k0 = copy_rank(*v);
+        const int sp = k0.spare;
+        const bool res = v->slot >= 0, rows = sp == 2 || k0.twice;
         if (rows) {
             kve::drop_rows(*v);
             sl[v->slot].synced = false;

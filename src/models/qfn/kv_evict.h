@@ -1,7 +1,8 @@
 #pragma once
 // Flash-Next: the one eviction order and the rules of an archive copy.
 //
-// Order: least recently used conversation first, every conversation alike (user decision 2026-11-12: no main priority; the
+// Order: conversations whose rewritten branch is held (Rank::branched), rows that are in VRAM too (Rank::twice), then the least
+// recently used, every one alike (user decision 2026-11-12: no main priority; the
 // scheduling value a request carries orders nothing here). The archive (archive room, host-RAM guard): only the ram-mode spare
 // tiers go before (Rank::spare). VRAM slots and the idle reclaim: plain LRU.
 //
@@ -26,10 +27,32 @@ struct Rank {
     // 0: not spare (an archived conversation; a resident with only its last turn end left). An archived conversation is a whole
     // re-prefill when it returns, a resident's checkpoint only when it branches (repro: protecting the states lost 12 archived ones)
     int spare = 0;
+    // a later turn rewrote this conversation and its branch is still held: without it only the tokens past the branch point are
+    // computed again, any other conversation is a whole re-prefill. After the spare copies, before every other conversation
+    bool branched = false;
+    // KV in VRAM, a resident conversation with archived rows: they are in its region too, dropping them (drop_rows, its states
+    // stay) costs one more write when it leaves VRAM; the only copy of another conversation is a whole re-prefill
+    bool twice = false;
 };
 inline bool goes_first(const Rank& a, const Rank& b) {
     if (a.spare != b.spare) return a.spare > b.spare;
+    if (a.branched != b.branched) return a.branched;
+    if (a.twice != b.twice) return a.twice;
     return a.used < b.used;
+}
+
+// Conv::heir: the id of the branch that rewrote c (0: none, or c was used again since). Counts while that branch is held
+template <class L, class C>
+bool branched(const L& convs, const C& c) {
+    if (!c.heir) return false;
+    for (const auto& x : convs)
+        if (x.id == c.heir) return true;
+    return false;
+}
+// A prompt that rewrites the end of an idle resident conversation: does the branch take over its slot (its archive copy keeps
+// the old end) instead of a second region? Only when that region would push another conversation out of VRAM.
+inline bool branch_in_place(bool own_lineage, bool src_idle, bool archive, bool free_slot, long long used, long long need, long long np) {
+    return own_lineage && src_idle && archive && (!free_slot || used + need > np);
 }
 
 // The conversation whose archive copy goes next: the first in the order among those skip() lets go, none without a copy.

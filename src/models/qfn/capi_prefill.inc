@@ -200,7 +200,7 @@ static int acquire_slot(FE* e, int n, const std::vector<int>& protect) {
             for (Worker* w : e->W) backed = backed && w->ss_backed(i);
             if (backed) cand.push_back(i);
         }
-        std::stable_sort(cand.begin(), cand.end(), [&](int a, int b) { return kve::goes_first(FE::rank_of(*e->sl[a].conv), FE::rank_of(*e->sl[b].conv)); });
+        std::stable_sort(cand.begin(), cand.end(), [&](int a, int b) { return kve::goes_first(e->rank_of(*e->sl[a].conv), e->rank_of(*e->sl[b].conv)); });
         std::vector<slotp::FbCand> fc;
         for (int i : cand) {
             const Slot& q = e->sl[i];
@@ -315,6 +315,7 @@ static int start_begin(void* p, const int* ids, int n, int k, unsigned long long
             const Conv& fc = *from->c;
             const long long src_tok = fc.slot >= 0 ? (long long)e->sl[fc.slot].hist.size() : (long long)fc.toks.size();
             d.turns = slotp::inherit_turns(from->L, hint, src_tok, fc.turns);
+            if (slotp::inherit_turns(from->L, hint, src_tok, 1)) from->c->heir = d.id;
         }
         e->convs.push_back(std::move(d));
         return &e->convs.back();
@@ -354,12 +355,23 @@ static int start_begin(void* p, const int* ids, int n, int k, unsigned long long
     } else if (s.c && s.c->slot >= 0) {  // a checkpoint of a resident sequence: its KV rows copied D2D into a new slot
         const int x = s.c->slot;
         const double t0 = FE::now_ms();
-        y = acquire_slot(e, n, {x});
+        // the branch takes over the slot when a second region would push another conversation out (the old end stays archived)
+        bool in_place = false;
+        {
+            const Slot& q0 = e->sl[x];
+            long long used = 0;
+            bool room = false;
+            for (const Slot& o : e->sl) used += o.cap, room |= !o.conv;
+            if (kve::branch_in_place(slotp::inherit_turns(s.L, hint, (long long)q0.hist.size(), 1) != 0, !q0.active, e->budget != 0, room, used,
+                                     e->periods_for(n + e->reserve), e->np))
+                in_place = q0.synced || (e->sync(x), e->sl[x].synced);  // (refused: the two regions as before)
+        }
+        if (!in_place) y = acquire_slot(e, n, {x});
         pf.ms_pool = FE::now_ms() - t0;  // (may evict + archive another slot)
         L = s.L;
         src = y < 0 ? "same slot" : "other slot";
         l_ck = true;  // (s.st: a checkpoint of s.c, forked into the new conversation)
-        if (y < 0) {  // no other slot (e.g. FLASH_MAX_SEQS=1): in place, the slot's conversation stays archived only
+        if (y < 0) {  // in_place, or no other slot (e.g. FLASH_MAX_SEQS=1): in place, the slot's conversation stays archived only
             if (e->sl[x].active) return e->hold = nullptr, -1;
             if (e->budget && !e->sl[x].synced) e->sync(x);
             y = x;
@@ -483,6 +495,7 @@ static int start_begin(void* p, const int* ids, int n, int k, unsigned long long
     q.used = target->used = ++e->tick;
     e->last_idle_s = target->t_used > 0 ? FE::now_ms() / 1e3 - target->t_used : -1;
     target->t_used = FE::now_ms() / 1e3;
+    target->heir = 0;  // (used again: no longer only the old end of a rewritten conversation)
     if (!e->resume_mode) target->turns++;  // [dyn-slots-r1]
     target->affinity = affinity;
     if (!e->budget) {  // archive off: forget the conversations without a slot
@@ -1099,11 +1112,14 @@ int qe_start_finish_slot(void* p, int slot) {
                 pf.src_st ? pf.src_st->kind : -1, pf.src_st && pf.src_st->pend ? " pend" : "", pf.src_segs.size());
         if (arch_check_on()) {
             if (pf.src_st) e->arch_verify(*pf.src_st, "fault source state", -1);
-            for (auto& g : pf.src_segs) e->arch_verify(*g, "fault source segment", g->t0, g->t1);
+            for (auto& w : pf.src_segs)
+                if (auto g = w.lock()) e->arch_verify(*g, "fault source segment", g->t0, g->t1);
         }
         e->fault(pf.slot, "prefill", n);
         e->sl[pf.slot].f_st = pf.src_st;
-        e->sl[pf.slot].f_segs = pf.src_segs;
+        e->sl[pf.slot].f_segs.clear();
+        for (auto& w : pf.src_segs)
+            if (auto g = w.lock()) e->sl[pf.slot].f_segs.push_back(std::move(g));
         e->last_pf_slot = pf.slot;
         for (auto it = e->pfs.begin(); it != e->pfs.end(); ++it)
             if (&*it == pp) { e->pfs.erase(it); break; }
