@@ -1,6 +1,6 @@
 # What each edition has
 
-HIA is one design, and each engine has a part of it. State of January 1, 2027, read from the code and the guides of the branches.
+HIA is one design, and each engine has a part of it. State of January 2, 2027, read from the code and the guides of the branches.
 
 **yes**: in the branch and usable with its documented settings. **part**: see the note. **no**: not there. **-**: does not apply.
 The `-plus` branches have the same HIA as the branch they are built on, unless a note says otherwise.
@@ -26,7 +26,7 @@ The `-plus` branches have the same HIA as the branch they are built on, unless a
 | **Tested with** | | | | | |
 | Models | Qwen2.5-7B and 14B, Nanbeige4.3-3B, Inkling-2-Mini, Qwen4 (10) | Qwen2.5-7B | Inkling-2-Mini | Muse-Glimmer-1.5-30B, INT4, Q8 and Q6_K | Muse-Glimmer-1.5-30B, INT4 |
 | Trees of drafts | no | no | no | `hia-vllm-plus` | `hia-gufo-plus` |
-| Experts of MoE models in RAM and VRAM, swapped if neither holds all | `hia-llama-plus` | no | no | no | no |
+| Experts of MoE models in RAM and VRAM, swapped if neither holds all | `hia-llama-plus` | no | `hia-qengine-plus` (15) | no | no |
 | Copies over the links of all GPUs (bunsui) | `hia-llama-plus` | - | no | `hia-vllm-plus` | - |
 
 1. A cache with several sequences uses full attention.
@@ -44,3 +44,4 @@ The `-plus` branches have the same HIA as the branch they are built on, unless a
 12. Only on integrated GPUs, or with `MUSE_GLIMMER_KV_BUDGET`.
 13. Gufo keeps the cells with 4 bits from the start, the rounding the model was trained with, so there is no lower half to move or to drop. Pruning is the first step (12).
 14. Once split, the cells are read with their upper 4 bits only, also while the lower ones are in RAM. All lower halves are dropped at once when RAM runs short, which does not change replies.
+15. On one GPU, for Agnes-3.1-Flash and Qwen4-35B-A3B; measured with Agnes-3.1-Flash. The CPU computes part of the experts that are not in VRAM. It is not used when QEngine keeps experts on disk (its disk tier).
