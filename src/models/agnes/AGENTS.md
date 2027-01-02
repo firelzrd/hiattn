@@ -17,7 +17,8 @@ what differs. Runs on one 24 GB card or two cards.
   keeps one copy of what is equal, so a fine-tune that changed one pass still loads right. `twin_of(li)`: the layer whose
   expert groups li uses; every budget counts such a group once. `FLASH_TWIN=0`: a copy per layer, same output.
 - `flash_pp::kExpertLayers` (`exchange_pp_plan.h`): 40, for the plans made before the load.
-- No DFlash2 drafter (it was trained for Qwen4): `dfl_default()` 0, drafts from the MTP head.
+- Qwen4's DFlash2 drafter reads other layers here (`dfq::tapl()`, `drafter_dfl.cuh`): Qwen4's layer l > 20 is layer l + 8.
+  With Qwen4's own layer numbers it is slower than the MTP head. `FLASH_DFLASH_TAPS=a,b,c,d,e` (test) picks others.
 - Reasoning efforts: `AGNES_RULES` (`server/features/think_budget.py`).
 
 ## Build

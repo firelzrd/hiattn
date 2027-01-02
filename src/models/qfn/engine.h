@@ -193,11 +193,7 @@ inline bool& g_small_card() { static bool b = false; return b; }
 // [q4-two-small-r1] small mode that keeps DFlash2 as the default drafter (flash_pp::SmallPick::dflash, flash_pp::small_dfl)
 inline bool& g_small_dfl() { static bool b = false; return b; }
 // (the rule is flash_pp::dfl_default_of, unit-tested in qfn_pp_plan_unit; this header does not include exchange_pp_plan.h)
-#ifdef QE_AGNES
-inline int dfl_default() { return 0; }  // (the DFlash2 drafter was trained on Qwen4: MTP drafts)
-#else
 inline int dfl_default() { return g_small_card() && !g_small_dfl() ? 0 : 1; }
-#endif
 // [q4-two-small-r2] small mode, a load that stops before its expert groups (Worker::load_deferred_groups: the free memory at the
 // budget is below the margin + the per-layer tables, so not even zero resident groups keep the margin free): the bytes it
 // was short, the largest over the ranks; qe_create's retry step (small_step) lowers the context by that much and resets it

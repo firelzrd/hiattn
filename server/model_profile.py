@@ -127,8 +127,8 @@ Q35_DEFAULTS = dict(served_name="qwen4-35b-a3b-qengine", lib="build/libqflash_q3
                     mtp_k=2)  # [q35-conf] 1 card: k=2 with the trunk-hidden chain beats k=3 and the confidence chain
 
 
-# Agnes-3.1-Flash (agnes_moe): the Qwen4 engine with 48 layers (libqflash_agnes.so). Everything a Qwen4 profile does holds
-# except the DFlash2 drafter, which was trained on Qwen4: MTP drafts
+# Agnes-3.1-Flash (agnes_moe): the Qwen4 engine with 48 layers (libqflash_agnes.so). Everything a Qwen4 profile does holds,
+# its DFlash2 drafter included
 AGNES_DEFAULTS = dict(Q35_DEFAULTS, served_name="agnes-3.1-flash-qengine", lib="build/libqflash_agnes.so")
 
 

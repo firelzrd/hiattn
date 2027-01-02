@@ -83,6 +83,12 @@ def run(root):
     os.remove(sf)
     os.remove(os.path.join(model, "mtp.safetensors"))
     check("no MTP head: nothing resolved", df.resolve(model, "q35") is None)
+    # 6. Agnes-3.1-Flash runs on the Qwen4 engine with the same drafter: the start must not skip it
+    import re
+    src = open(os.path.join(os.path.dirname(df.__file__), "core", "app.py")).read()
+    gates = re.findall(r"(?m)^ *(?:el)?if (.*q35.*):.*\n(?:.*\n){1,8}?.*dflash_fetch\.resolve\(args\.model, \"q35\"", src)
+    skips = re.findall(r'(?m)^ *elif getattr\(args\.profile, "agnes", False\):.*\n *pass', src)
+    check("Agnes-3.1-Flash gets the drafter too", len(gates) == 2 and not any("agnes" in g for g in gates) and not skips)
     return ok[0]
 
 

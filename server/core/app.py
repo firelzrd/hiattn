@@ -143,7 +143,7 @@ def main():
     sizes, rwhy = replica_layout(args)
     if len(sizes) >= 2:  # [qwen4-replica] the router process: no engine here, N worker processes (server/core/replica.py)
         from core import replica
-        if getattr(args.profile, "q35", False) and not args.profile.agnes:  # [q4-dfl-fetch] (review M1) the drafter once here, not N downloads
+        if getattr(args.profile, "q35", False):  # [q4-dfl-fetch] (review M1) the drafter once here, not N downloads
             import dflash_fetch
             p = dflash_fetch.resolve(args.model, "q35", devices=args.devices or env_str("QE_DEVICES"))
             if p and getattr(args, "env0", None) is not None and os.environ.get("FLASH_DFLASH_MODEL") == p:
@@ -173,8 +173,6 @@ def main():
             print(f"[server] gpt-oss: --disk-cache {args.disk_cache} ignored: the gpt-oss engine keeps its prompt cache in "
                   "VRAM and host RAM only (lost at a restart)", flush=True)
             args.disk_cache = ""
-    elif getattr(args.profile, "agnes", False):  # no DFlash2 drafter for this model: MTP drafts, nothing to fetch
-        pass
     elif args.profile.is_flash and getattr(args.profile, "q35", False):
         # [q4-dfl-fetch] Qwen4-35B-A3B: the DFlash2 drafter found or fetched once (pinned revision + sha256) like the 27B's;
         # a model directory downloaded from its HF repo has none, so a start without it decoded with MTP drafts only

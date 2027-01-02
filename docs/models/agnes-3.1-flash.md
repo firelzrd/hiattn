@@ -53,12 +53,28 @@ Decode: `flash_run_agnes`, 600 greedy tokens. Prompts: time to the end of a 76-t
 | prompt of about 114,600 tokens | 17.0 s | 10.9 s | 8.8 s |
 | prompt of 235,903 tokens | - | 24.1 s | - |
 
+Qwen4's [DFlash2 drafter](qwen4-35b-a3b.md#dflash2-drafter) works for this model too: the repeated block only moves the
+layers that it reads. The server finds or downloads it as for Qwen4 and uses it by default, `FLASH_DFLASH=0` goes back to
+the MTP head. It makes code and structured text up to 1.55 times as fast; prose changes little, and one of the stories
+below got slower. `flash_run_agnes`, 500 greedy tokens, 32,768 context, tok/s:
+
+| | 1 card: MTP | DFlash2 | 2 cards: MTP | DFlash2 |
+|---|---:|---:|---:|---:|
+| code (Rust) | 285 | 390 | 369 | 499 |
+| JSON | 297 | 462 | 387 | 574 |
+| English story | 210 | 199 | 267 | 268 |
+| English explanation | 222 | 229 | 281 | 289 |
+| Japanese explanation | 168 | 166 | 220 | 234 |
+| Japanese story | 159 | 159 | 237 | 201 |
+
+On the server (`--max-ctx 65536`, 500 greedy tokens without thinking, other prompts): code 311 -> 391 on one card and
+396 -> 499 on two, JSON 336 -> 489 and 440 -> 532, Japanese prose unchanged (183, and 233 to 235).
+
 On one card at the default 262,144 context about a third of the experts (5.4 GB) stay in host RAM; a smaller `--max-ctx`
 brings them onto the card.
 
 ## Differences from Qwen4-35B-A3B
 
-- Drafts come from the MTP head: the DFlash2 drafter belongs to Qwen4.
 - Reasoning efforts: `low`, `high` (`medium` is the same) and `xhigh`, the default; `off` or `none` turns thinking off.
 - With two 24 GB cards, [D3](qwen4-35b-a3b.md#d3-two-card-prefill-for-long-prompts) is on with
   `--max-ctx 131072`. At the default 262,144 its work area does not fit beside the KV pool: the server says so

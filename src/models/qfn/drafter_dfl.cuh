@@ -14,7 +14,21 @@ namespace dfq {
 constexpr int DH = 2048, DNQ = 16, DNKV = 2, DHD = 128, NL = 5, NT = 5, BLK = 8, ND = BLK - 1, WIN = 2048, DTOPK = 16,
               RANK = 256, GS = 16, G = DH / GS, KP = 4 * G, RING = WIN + 64, SPLITS = 32, DINTER = 6144,
               QKV = (DNQ + 2 * DNKV) * DHD, KVW = 2 * DNKV * DHD, MASKTOK = 248077, CTXR = 256;
-constexpr int TAPL[NT] = {20, 24, 28, 32, 36};
+#ifdef QE_AGNES
+// Agnes runs Qwen4's layers 16-19 three times, so Qwen4's layer l > 20 is its layer l + 8. The state before Qwen4's layer
+// 20 exists after every pass; FLASH_DFLASH_TAPS=a,b,c,d,e (test) picks others
+inline const int* tapl() {
+    static const std::array<int, NT> t = [] {
+        std::array<int, NT> v = {20, 32, 36, 40, 44};
+        if (const char* e = env_str("FLASH_DFLASH_TAPS")) CHECK(sscanf(e, "%d,%d,%d,%d,%d", &v[0], &v[1], &v[2], &v[3], &v[4]) == NT, "FLASH_DFLASH_TAPS: five layers");
+        return v;
+    }();
+    return t.data();
+}
+#else
+constexpr int kTapL[NT] = {20, 24, 28, 32, 36};
+inline const int* tapl() { return kTapL; }
+#endif
 constexpr float EPS = 1e-6f;
 struct Ring {
     bf16* k[NL];
@@ -787,7 +801,7 @@ void* Worker::dfl_alloc(size_t bytes) {
 void Worker::dfl_load(const SafeTensors& st) {
 #ifndef QE_Q35
     (void)st;
-    if (p_.rank == 0) fprintf(stderr, "[flash] FLASH_DFLASH: the DFlash2 drafter exists for Qwen4-35B-A3B builds only: MTP drafts\n");
+    if (p_.rank == 0) fprintf(stderr, "[flash] FLASH_DFLASH: the DFlash2 drafter exists for the Qwen4-35B-A3B and Agnes-3.1-Flash builds only: MTP drafts\n");
     return;
 #else
     using namespace dfq;
@@ -1076,7 +1090,7 @@ void Worker::dfl_adapt_setup() {
 void Worker::dfl_tap(int li, int mc, int off, int n) {
     if ((!dfl_ && !cpt_cap_) || mc <= 0) return;
     int j = -1;
-    for (int i = 0; i < dfq::NT; i++) if (dfq::TAPL[i] == li) j = i;
+    for (int i = 0; i < dfq::NT; i++) if (dfq::tapl()[i] == li) j = i;
     if (j < 0) return;
     if (!dfl_) {  // [q35-dfl-ctx] a context-parallel worker: rows of the prompt's last positions to the TP ranks
         dfq::k_tap_rel<<<mc, 256, 0, st_>>>(x_, off, cpt_rel_d_, cpt_cap_, j, cpt_dst_[0], cpt_dst_[1]);
