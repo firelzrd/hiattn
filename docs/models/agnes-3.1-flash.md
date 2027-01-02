@@ -44,14 +44,15 @@ Next-token KL against the 16-bit model (four texts: Japanese, code, English and 
 ## Speed
 
 RTX 3090 cards (two: GPU P2P over NVLink), the `kf` checkpoint, one conversation, MTP drafts, measured January 2, 2027.
-Decode: `flash_run_agnes`, 600 greedy tokens. Prompts: time to the end of a 76-token reply, on the server.
+Decode: `flash_run_agnes`, 600 greedy tokens. Prompts: time to the end of a 76-token reply, on the server; tok/s are
+the prompt's tokens over that time, so reading alone is a little faster.
 
 | | 1 card | 2 cards | 2 cards, `--max-ctx 131072` (D3) |
 |---|---:|---:|---:|
 | decode, code / Japanese prose, tok/s | 303 / 181 | 392 / 220 | - |
-| prompt of 12,131 tokens | - | 1.3 s | 1.1 s |
-| prompt of about 114,600 tokens | 17.0 s | 10.9 s | 8.8 s |
-| prompt of 235,903 tokens | - | 24.1 s | - |
+| prompt of 12,131 tokens | - | 1.3 s, 9,300 tok/s | 1.1 s, 11,000 tok/s |
+| prompt of about 114,600 tokens | 17.0 s, 6,700 tok/s | 10.9 s, 10,500 tok/s | 8.8 s, 13,000 tok/s |
+| prompt of 235,903 tokens | - | 24.1 s, 9,800 tok/s | - |
 
 Qwen4's [DFlash2 drafter](qwen4-35b-a3b.md#dflash2-drafter) works for this model too: the repeated block only moves the
 layers that it reads. The server finds or downloads it as for Qwen4 and uses it by default, `FLASH_DFLASH=0` goes back to
