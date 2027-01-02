@@ -20,15 +20,13 @@ HIA is on by default in all of them, from the length where it is faster than ful
 | Branch | Built on | Adds |
 |---|---|---|
 | [`hia-llama-plus`](https://github.com/firelzrd/hiattn/tree/hia-llama-plus) | `hia-llama` | models larger than VRAM: the experts of MoE models stay in RAM and those in use in VRAM ([MoE Jukebox](https://github.com/firelzrd/moe-jukebox)), or are swapped between the two if they do not fit in RAM either; older KV cells move out of VRAM when it runs short; copies over the links of all GPUs ([bunsui](https://github.com/firelzrd/bunsui)) |
-| [`hia-qengine-plus`](https://github.com/firelzrd/hiattn/tree/hia-qengine-plus) | `hia-qengine` | on one GPU, for Agnes-3.1-Flash and Qwen4-35B-A3B: the CPU computes part of the experts that do not fit in VRAM (MoE Jukebox). Agnes-3.1-Flash on an RTX 3090 with 16 GB free writes one reply at 106 to 131 tokens per second instead of 69 to 80. Nothing changes for Inkling-2-Mini |
+| [`hia-qengine-plus`](https://github.com/firelzrd/hiattn/tree/hia-qengine-plus) | `hia-qengine` | MoE models on one GPU: the CPU computes part of the experts that do not fit in VRAM (MoE Jukebox). Nothing changes for Inkling-2-Mini |
 | [`hia-vllm-plus`](https://github.com/firelzrd/hiattn/tree/hia-vllm-plus) | `hia-vllm` | trees of drafts, which make generation 17 to 33% faster; copies over the links of both GPUs (bunsui); 8-bit weights by default |
 | [`hia-gufo-plus`](https://github.com/firelzrd/hiattn/tree/hia-gufo-plus) | `hia-gufo` | trees of drafts, which make one request 16 to 32% faster and are worth less with several at once. |
 
 `hia-vllm` itself keeps older KV cells in RAM, saves the KV cache of a prompt to files by name, and lowers the precision of old text step by step when VRAM and RAM are full, before it drops a conversation. Another reply or a changed message mostly does not read the whole text again.
 
 On integrated GPUs the KV cache of `hia-gufo` takes memory as texts grow, and keeps only summaries of the least read parts when no more is free.
-
-`hia-qengine-plus` and `hia-qengine` also run Agnes-3.1-Flash ([guide](https://github.com/firelzrd/hiattn/blob/hia-qengine-plus/docs/models/agnes-3.1-flash.md), [converted weights](https://huggingface.co/firelzrd/Agnes-3.1-Flash-QEngine)). The model has sparse attention of its own, so HIA's index is not used with it.
 
 No edition has all of the design yet. [What each edition has](docs/features.md) compares them part by part.
 
