@@ -28,12 +28,7 @@ HIA is on by default in all of them, from the length where it is faster than ful
 
 On integrated GPUs the KV cache of `hia-gufo` takes memory as texts grow, and keeps only summaries of the least read parts when no more is free.
 
-`hia-qengine-plus` and `hia-qengine` also run Agnes-3.1-Flash ([guide](https://github.com/firelzrd/hiattn/blob/hia-qengine-plus/docs/models/agnes-3.1-flash.md), [converted weights](https://huggingface.co/firelzrd/Agnes-3.1-Flash-QEngine)). The model has sparse attention of its own, so HIA's index is not used with it. On one GPU without enough VRAM, MoE Jukebox in `hia-qengine-plus` helps; on two RTX 3090s everything fits:
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/hia-charts/agnes-dark.png">
-  <img alt="Agnes-3.1-Flash on two RTX 3090s with hia-qengine-plus, tokens per second: reading a prompt of 114k tokens 13,000, generating JSON 532, Rust code 491 to 532, English prose 279 to 354." src="docs/hia-charts/agnes-light.png">
-</picture>
+`hia-qengine-plus` and `hia-qengine` also run Agnes-3.1-Flash ([guide](https://github.com/firelzrd/hiattn/blob/hia-qengine-plus/docs/models/agnes-3.1-flash.md), [converted weights](https://huggingface.co/firelzrd/Agnes-3.1-Flash-QEngine)). The model has sparse attention of its own, so HIA's index is not used with it.
 
 No edition has all of the design yet. [What each edition has](docs/features.md) compares them part by part.
 
