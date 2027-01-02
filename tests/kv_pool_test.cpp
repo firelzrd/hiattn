@@ -187,8 +187,10 @@ std::vector<float> Reference(const std::vector<float>& keys,
   return out;
 }
 
+constexpr std::uint32_t kKeys = 5160;  // of TestKernels' text
+
 void TestKernels(const rocm::DeviceModel& model) {
-  constexpr std::uint32_t kContext = 8192, kLayer = 3, kKeys = 5160;
+  constexpr std::uint32_t kContext = 8192, kLayer = 3;
   constexpr std::uint32_t kChunks = kKeys / rocm::kHiaChunk;
   std::string error;
   const auto pool =
