@@ -15,16 +15,9 @@ HIA is a method, not one program. This repository holds an implementation for ea
 
 HIA is on by default in all of them, from the length where it is faster than full attention. The table shows how to turn it off.
 
-**For everyday use**, four more branches add what makes a server practical, with everything on by default:
+**For everyday use** there is [EZInfer](https://github.com/firelzrd/EZInfer): one command starts a model in the fastest setup for the machine. Its engines are these four with more added, such as trees of drafts and MoE models larger than VRAM. They were the `-plus` branches here until January 2, 2027 and are now the `engine/` branches there, with their history.
 
-| Branch | Built on | Adds |
-|---|---|---|
-| [`hia-llama-plus`](https://github.com/firelzrd/hiattn/tree/hia-llama-plus) | `hia-llama` | models larger than VRAM: the experts of MoE models stay in RAM and those in use in VRAM ([MoE Jukebox](https://github.com/firelzrd/moe-jukebox)), or are swapped between the two if they do not fit in RAM either; older KV cells move out of VRAM when it runs short; copies over the links of all GPUs ([bunsui](https://github.com/firelzrd/bunsui)) |
-| [`hia-qengine-plus`](https://github.com/firelzrd/hiattn/tree/hia-qengine-plus) | `hia-qengine` | MoE models on one GPU: the CPU computes part of the experts that do not fit in VRAM (MoE Jukebox). Nothing changes for Inkling-2-Mini |
-| [`hia-vllm-plus`](https://github.com/firelzrd/hiattn/tree/hia-vllm-plus) | `hia-vllm` | trees of drafts, which make generation 17 to 33% faster; copies over the links of both GPUs (bunsui); 8-bit weights by default |
-| [`hia-gufo-plus`](https://github.com/firelzrd/hiattn/tree/hia-gufo-plus) | `hia-gufo` | trees of drafts, which make one request 16 to 32% faster and are worth less with several at once. |
-
-`hia-vllm` itself keeps older KV cells in RAM, saves the KV cache of a prompt to files by name, and lowers the precision of old text step by step when VRAM and RAM are full, before it drops a conversation. Another reply or a changed message mostly does not read the whole text again.
+`hia-vllm` keeps older KV cells in RAM, saves the KV cache of a prompt to files by name, and lowers the precision of old text step by step when VRAM and RAM are full, before it drops a conversation. Another reply or a changed message mostly does not read the whole text again.
 
 On integrated GPUs the KV cache of `hia-gufo` takes memory as texts grow, and keeps only summaries of the least read parts when no more is free.
 
