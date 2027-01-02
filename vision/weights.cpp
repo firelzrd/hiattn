@@ -153,6 +153,8 @@ std::optional<VisionConfig> VisionConfig::Parse(std::string_view json,
 
 void DecodeRow(const QuantizedMatrix& matrix, std::uint32_t row, float* out) {
   if (matrix.ggml_data != nullptr) {
+    if (matrix.ggml_head != 0)
+      row = GgufHeadRow(row, matrix.ggml_head);
     const std::size_t row_bytes =
         core::EncodedSizeBytes(matrix.ggml_type, matrix.cols);
     if (!quant::DequantizeRow(matrix.ggml_type,
@@ -334,14 +336,23 @@ bool LoadGgufVision(const std::filesystem::path& file,
                         .ggml_data = static_cast<const std::uint8_t*>(t.data)};
       return {m, GgufVec(r, name + ".bias", rows)};
     };
+    // Queries and keys, back in the order that the rotation expects.
+    const auto rotated = [&](const std::string& name) -> VisionLinear {
+      VisionLinear out = linear(name, c.hidden_size, c.hidden_size);
+      out.weight.ggml_head = c.HeadDim();
+      const std::vector<float> bias = out.bias;
+      for (std::uint32_t i = 0; i < c.hidden_size; ++i)
+        out.bias[i] = bias[GgufHeadRow(i, c.HeadDim())];
+      return out;
+    };
     out->layers.reserve(c.num_layers);
     for (std::uint32_t i = 0; i < c.num_layers; ++i) {
       const std::string blk = "v.blk." + std::to_string(i) + ".";
       out->layers.push_back({
           .norm1 = norm(blk + "ln1"),
           .norm2 = norm(blk + "ln2"),
-          .q = linear(blk + "attn_q", c.hidden_size, c.hidden_size),
-          .k = linear(blk + "attn_k", c.hidden_size, c.hidden_size),
+          .q = rotated(blk + "attn_q"),
+          .k = rotated(blk + "attn_k"),
           .v = linear(blk + "attn_v", c.hidden_size, c.hidden_size),
           .o = linear(blk + "attn_out", c.hidden_size, c.hidden_size),
           .up = linear(blk + "ffn_up", c.ffn_size, c.hidden_size),

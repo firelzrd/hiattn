@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "tiny_model.hpp"
+#include "vision/weights.hpp"
 
 namespace gufo::models::muse_glimmer::test {
 
@@ -96,6 +97,11 @@ protected:
   void U32(const std::string& key, std::uint32_t value) {
     Key(&head_, key, 4);
     Put(&head_, value);
+    ++count_;
+  }
+  void Bool(const std::string& key, bool value) {
+    Key(&head_, key, 7);
+    Put<std::uint8_t>(&head_, value ? 1 : 0);
     ++count_;
   }
   void F32(const std::string& key, float value) {
@@ -354,6 +360,89 @@ private:
   }
 
   std::map<std::string, const Tensor*> source_;
+};
+
+/// An image encoder as an mmproj file, its matrices in FP32. Queries and keys
+/// are interleaved per head, as in Meta's file: row 2j + r of a head is row
+/// j + r * head / 2 of the safetensors.
+class TinyVisionGguf : public GgufFiles {
+public:
+  explicit TinyVisionGguf(const vision::VisionWeights& from) : GgufFiles(0) {
+    const auto& c = from.config;
+    const std::uint64_t n = c.hidden_size;
+    Floats("v.patch_embd.weight", {c.patch_size, c.patch_size, 3, n},
+           from.patch);
+    Floats("v.position_embd.weight",
+           {n, std::uint64_t{c.grid_side} * c.grid_side}, from.positions);
+    Norm("v.pre_ln", from.norm_pre);
+    Norm("v.post_ln", from.norm_post);
+    for (std::size_t i = 0; i < from.layers.size(); ++i) {
+      const auto& layer = from.layers[i];
+      const std::string blk = "v.blk." + std::to_string(i) + ".";
+      Norm(blk + "ln1", layer.norm1);
+      Norm(blk + "ln2", layer.norm2);
+      Linear(blk + "attn_q", layer.q, c.HeadDim());
+      Linear(blk + "attn_k", layer.k, c.HeadDim());
+      Linear(blk + "attn_v", layer.v);
+      Linear(blk + "attn_out", layer.o);
+      Linear(blk + "ffn_up", layer.up);
+      Linear(blk + "ffn_down", layer.down);
+    }
+    Matrix("mm.0.weight", from.adapter_in);
+    Matrix("mm.1.weight", from.adapter_out);
+    Matrix("mm.2.weight", from.projection);
+    const std::string p = "clip.vision.";
+    Text("general.architecture", "clip");
+    Bool("clip.has_vision_encoder", true);
+    Text(p + "projector_type", "muse-glimmer-1.5");
+    U32(p + "block_count", c.num_layers);
+    U32(p + "embedding_length", c.hidden_size);
+    U32(p + "feed_forward_length", c.ffn_size);
+    U32(p + "attention.head_count", c.num_heads);
+    U32(p + "patch_size", c.patch_size);
+    U32(p + "spatial_merge_size", c.merge_size);
+    U32(p + "projection_dim", c.output_size);
+    F32(p + "attention.layer_norm_epsilon", c.norm_eps);
+    file = path / "mmproj.gguf";
+    WriteFile();
+  }
+
+private:
+  void Floats(const std::string& name, std::vector<std::uint64_t> dims,
+              const std::vector<float>& values) {
+    std::vector<std::uint8_t> bytes(values.size() * 4);
+    std::memcpy(bytes.data(), values.data(), bytes.size());
+    tensors_gguf_.push_back(
+        {name, std::move(dims), core::GgmlType::kF32, std::move(bytes)});
+  }
+  void Norm(const std::string& name, const vision::VisionNorm& norm) {
+    Floats(name + ".weight", {norm.weight.size()}, norm.weight);
+    Floats(name + ".bias", {norm.bias.size()}, norm.bias);
+  }
+  /// `head`: rows of a head to interleave, 0 to keep their order.
+  template<class From>
+  void Matrix(const std::string& name, const From& from,
+              std::uint32_t head = 0) {
+    std::vector<float> values(std::size_t{from.rows} * from.cols);
+    for (std::uint32_t row = 0; row < from.rows; ++row)
+      DecodeRow(from, Source(row, head),
+                values.data() + std::size_t{row} * from.cols);
+    Floats(name, {from.cols, from.rows}, values);
+  }
+  void Linear(const std::string& name, const vision::VisionLinear& from,
+              std::uint32_t head = 0) {
+    Matrix(name + ".weight", from.weight, head);
+    std::vector<float> bias(from.bias.size());
+    for (std::uint32_t i = 0; i < bias.size(); ++i)
+      bias[i] = from.bias[Source(i, head)];
+    Floats(name + ".bias", {bias.size()}, bias);
+  }
+  static std::uint32_t Source(std::uint32_t row, std::uint32_t head) {
+    if (head == 0)
+      return row;
+    const std::uint32_t at = row % head;
+    return row - at + at / 2 + at % 2 * (head / 2);
+  }
 };
 
 }  // namespace gufo::models::muse_glimmer::test

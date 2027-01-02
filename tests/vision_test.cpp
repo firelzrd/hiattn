@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "fixture.hpp"
+#include "tiny_gguf.hpp"
 #include "tiny_model.hpp"
 #include "vision/prompt.hpp"
 #include "vision/resize.hpp"
@@ -52,6 +53,43 @@ void TestWeights() {
   const std::uint8_t tied[2] = {0x04, 0x3C};  // 1 + 2^-8
   DecodeRow(QuantizedMatrix{1, 32, bytes.data(), tied, nullptr}, 0, row);
   CHECK(row[0] == 1.0F && row[1] == -1.0F);
+}
+
+/// An mmproj file gives the encoder the weights that the safetensors give it.
+void TestGguf() {
+  std::string error;
+  const test::TinyModel tiny({}, true);
+  const auto want = VisionWeights::Open(tiny.path, &error);
+  CHECK(want);
+  const test::TinyVisionGguf files(*want);
+  const auto got = VisionWeights::Open(files.file, &error);
+  if (!got)
+    std::fprintf(stderr, "%s\n", error.c_str());
+  CHECK(got && got->layers.size() == want->layers.size());
+  CHECK(got->config.full == want->config.full);
+  CHECK(got->patch == want->patch && got->positions == want->positions);
+  const auto same = [](const auto& a, const auto& b) {
+    CHECK(a.rows == b.rows && a.cols == b.cols);
+    std::vector<float> x(a.cols), y(b.cols);
+    for (std::uint32_t row = 0; row < a.rows; ++row) {
+      DecodeRow(a, row, x.data());
+      DecodeRow(b, row, y.data());
+      CHECK(x == y);
+    }
+  };
+  for (std::size_t i = 0; i < want->layers.size(); ++i) {
+    const auto& a = got->layers[i];
+    const auto& b = want->layers[i];
+    for (const auto part :
+         {&VisionLayer::q, &VisionLayer::k, &VisionLayer::v, &VisionLayer::o,
+          &VisionLayer::up, &VisionLayer::down}) {
+      same((a.*part).weight, (b.*part).weight);
+      CHECK((a.*part).bias == (b.*part).bias);
+    }
+  }
+  same(got->adapter_in, want->adapter_in);
+  same(got->adapter_out, want->adapter_out);
+  same(got->projection, want->projection);
 }
 
 gufo::core::Image Pattern(std::uint32_t width, std::uint32_t height) {
@@ -217,6 +255,7 @@ void TestPrompts() {
 
 int main() {
   TestWeights();
+  TestGguf();
   TestSizes();
   TestGridsAgainstTransformers();
   TestPrompts();

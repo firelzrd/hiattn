@@ -65,7 +65,18 @@ struct QuantizedMatrix {
   /// GGUF mmproj files: when non-null, rows are decoded from GGML storage.
   core::GgmlType ggml_type{core::GgmlType::kF32};
   const std::uint8_t* ggml_data{nullptr};
+  /// Non-zero when the GGUF file interleaves the rows of each head of this
+  /// many: see GgufHeadRow.
+  std::uint32_t ggml_head{0};
 };
+
+/// Where a GGUF file has row `row` of the queries or keys. Rotated pairs are
+/// `head` / 2 rows apart in Meta's files and here, and neighbors in GGUF.
+[[nodiscard]] constexpr std::uint32_t GgufHeadRow(std::uint32_t row,
+                                                  std::uint32_t head) noexcept {
+  const std::uint32_t at = row % head;
+  return row - at + 2 * (at % (head / 2)) + at / (head / 2);
+}
 void DecodeRow(const QuantizedMatrix& matrix, std::uint32_t row, float* out);
 
 /// bfloat16 [rows][cols] (or GGML-stored rows when `ggml_data` is non-null).

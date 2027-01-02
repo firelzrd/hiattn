@@ -35,6 +35,9 @@ Notable user-facing changes are recorded here. Versions follow `version` in
   rotated its queries and keys wrongly, which made drafts worse but no reply wrong.
   One request decodes code 50% faster with `UD-Q4_K_XL` and 66% faster with
   `UD-IQ4_XS`, prose 24% and 25%.
+* **vision:** images are seen correctly with an mmproj GGUF (`--mmproj`). Its
+  queries and keys are interleaved per head, and were read as if they were not,
+  so the model described something else. Meta's INT4 directory was not affected.
 
 ### Performance
 
